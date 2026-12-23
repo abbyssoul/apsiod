@@ -1,0 +1,15 @@
+# Lets one user in through the gateway, whose account is the only one that can connect
+[Unit]
+Description=Socket of the 9P file server for %i
+Documentation=man:apsiod(8)
+
+[Socket]
+ListenStream=/run/apsiod/users/%i
+SocketUser=root
+SocketGroup=apsiod
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

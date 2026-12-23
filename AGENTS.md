@@ -1,0 +1,36 @@
+# Working on apsiod
+
+apsiod is the server daemon around libapsio: settings, accounts, signals, and the systemd service. The protocol, TLS and
+files are the work of libapsio and libkasofs: fix those there.
+
+Read [the C++ coding conventions](docs/coding_convention.md) before writing or reviewing C++ in this repository.
+They are [libsolace](https://github.com/abbyssoul/libsolace)'s conventions with this project's specifics.
+Apply them to all code and tests. Keep changes local and keep the code buildable as C++17 through C++23.
+
+- Never allocate implicitly. Resource-owning types are move-only and are created by `make*` factories that take a
+  `MemoryManager&` and return `Result<T, Error>`. Containers have a fixed capacity and never grow.
+- Return expected failures as `Result` (`Ok`, `makeError`), and absence as `Optional` (`none`). Exceptions are
+  only for contract violations, raised through the `assert*` helpers.
+- Return outputs by value. Use an output parameter only for caller-owned storage, as a writable view or `T& dest`,
+  and never as a pointer. New constants are `PascalCase`.
+- Use east const and default to `auto const` for initialised locals. Use `mv`/`fwd` rather than
+  `std::move`/`std::forward`. Use libsolace views and containers rather than STL ones. Views are trivially
+  copyable: pass them by value.
+- Format with `.clang-format`: tabs, 120 columns, and the return type on its own line in top-level definitions.
+- A setting that is not understood, or has no effect, stops the start. Never warn and go on: an administrator would
+  think that files are protected. New settings need unit tests, a line in `man/apsiod.conf.5`, and if useful one in
+  `docs/example.conf`.
+- One daemon serves the files of one user, the one that runs it, and refuses root. The library accesses all files as
+  the user of the process, so letting anyone else in would give them that user's rights.
+- Several users have a gateway, which only passes connections on, and a daemon each. Whatever needs root is left to
+  systemd: do not add code that runs as root. `test/vm/units.sh` tests the units, see CONTRIBUTING.md.
+- Claims about speed need `test/speed/compare.sh` beside NFS, not a number of our own: "319 MB/s" looked good until
+  NFS was measured. Doubt a result that is far off, for either side: NFS with TLS first got 40 MB/s, only because the
+  virtual machine had not loaded the processor's cipher driver.
+- Skip the tests of dependencies with `lib*/*:tools.build:skip_test=True`. With `*:` GTest is missing here too.
+- Move the pins in `ci/export-deps.sh` when code needs something new of a sibling: a build with `DEPS_SOURCE=..` does not
+  notice that the pinned one lacks it.
+- Dependencies that are not released yet must be exported to the Conan cache first: `bash ci/export-deps.sh`
+  (or `DEPS_SOURCE=.. bash ci/export-deps.sh` to use sibling checkouts). Export again after changing a sibling.
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
+  and run `make test`, `make test-integration` and `make codecheck`.

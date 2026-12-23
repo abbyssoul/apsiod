@@ -1,0 +1,46 @@
+# Serves the files of one user: enable apsiod@alice for the settings in /etc/apsiod/alice.conf
+[Unit]
+Description=9P file server for %i
+Documentation=man:apsiod(8) man:apsiod.conf(5)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+User=%i
+ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/apsiod --config /etc/apsiod/%i.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Mistakes in the settings do not go away by themselves
+RestartPreventExitStatus=78
+# For sockets: unix:/run/apsiod/%i/socket
+RuntimeDirectory=apsiod/%i
+# Every file that a client uses takes one or two
+LimitNOFILE=524288
+
+# It never needs more rights than those of the user
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# To share a directory read-only: ReadOnlyPaths=
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

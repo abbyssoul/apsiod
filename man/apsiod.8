@@ -1,0 +1,172 @@
+.TH APSIOD 8 "2026-12-23" "apsiod 0.1.0" "System Administration"
+.SH NAME
+apsiod \- serve files over 9P, encrypted by TLS
+.SH SYNOPSIS
+.B apsiod
+.RB [ \-\-config
+.IR file ]
+.RB [ \-\-check ]
+.br
+.B systemctl start apsiod@\fIuser
+.br
+.B systemctl start apsiod-gateway
+.br
+.B systemctl start apsiod-user@\fIuser\fB.socket
+.SH DESCRIPTION
+.B apsiod
+shares directories of this computer with the 9P protocol.
+The Linux kernel can mount them, over the network with
+.BR mount.9ps (8),
+as can other 9P clients.
+.PP
+Connections over the network are always encrypted with TLS 1.3, and users are
+identified by certificates.
+On the same computer, a client can also use a Unix socket, and the kernel tells
+which user it is.
+.SS One daemon for each user
+The daemon runs as an ordinary user, serves the files that this user can access,
+and lets nobody else in, whatever certificate they have.
+Files that clients create belong to that user.
+It refuses to run as root.
+.PP
+The service
+.BI apsiod@ user
+runs as
+.IR user ,
+with the settings in
+.IR /etc/apsiod/user.conf .
+.SS A gateway for several users
+Several users can share one port.
+The service
+.B apsiod-gateway
+runs as the account
+.BR apsiod ,
+which has no files.
+It verifies the certificate of each client, and passes the connection to the
+daemon of that user, through the socket
+.IR /run/apsiod/users/user .
+.PP
+Each of these sockets belongs to a unit
+.BI apsiod-user@ user .socket\fR,
+and only the gateway can connect to it.
+The first connection starts the daemon, as that user, with the settings in
+.IR /etc/apsiod/users.conf .
+Only users whose socket is enabled can connect, so this is also the list of who
+is let in.
+To stop the socket ends the connections of its user.
+.PP
+No part of this runs as root, other than systemd.
+But who takes over the gateway can act as any user with a socket, as the daemons
+trust it to know who a client is.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIfile"
+Read the settings from
+.IR file ,
+which
+.BR apsiod.conf (5)
+describes.
+.TP
+.BR \-t ", " \-\-check
+Find mistakes, but do not serve anything.
+This reads the settings, opens the directories, and loads the certificates.
+It can be used while the daemon runs.
+Run it as the same user as the daemon.
+It can not tell if an address is in use, or if this computer has it.
+.TP
+.BR \-h ", " \-\-help
+.TQ
+.BR \-v ", " \-\-version
+Print a summary, or the version.
+.SH SIGNALS
+.TP
+.B SIGHUP
+Read the certificates, the private key, the revoked certificates and the pinned
+keys again.
+If anything is wrong with them, those in use stay, and the log says so.
+Otherwise, connections of users who would not be accepted any more are ended, and
+others go on.
+Other settings are only read at the start.
+.TP
+.BR SIGTERM ", " SIGINT
+End all connections and stop.
+.SH EXIT STATUS
+0 after a signal to stop, or if
+.B \-\-check
+finds no mistakes.
+78 if the file with the settings can not be read or has mistakes.
+1 after other errors.
+.SH FILES
+.TP
+.I /etc/apsiod/apsiod.conf
+Settings, unless
+.B \-\-config
+is given.
+.TP
+.I /etc/apsiod/user.conf
+Settings of the service
+.BI apsiod@ user \fR.
+.TP
+.I /etc/apsiod/gateway.conf
+Settings of the service
+.BR apsiod-gateway .
+.TP
+.I /etc/apsiod/users.conf
+Settings of all services
+.BI apsiod-user@ user \fR.
+.SH EXAMPLES
+Serve the files of alice, after a check:
+.PP
+.RS
+.EX
+sudo -u alice apsiod --check --config /etc/apsiod/alice.conf
+sudo systemctl enable --now apsiod@alice
+.EE
+.RE
+.PP
+Serve several users through a gateway:
+.PP
+.RS
+.EX
+sudo systemctl enable --now apsiod-gateway
+sudo systemctl enable --now apsiod-user@alice.socket apsiod-user@bob.socket
+.EE
+.RE
+.PP
+Do not let bob in any more:
+.PP
+.RS
+.EX
+sudo systemctl disable --now apsiod-user@bob.socket
+.EE
+.RE
+.PP
+Mount files on another computer:
+.PP
+.RS
+.EX
+sudo mount -t 9ps files.example.org:/home /mnt/home \e
+    -o cert=/etc/9ps/alice.crt,key=/etc/9ps/alice.key,ca=/etc/9ps/servers-ca.crt
+.EE
+.RE
+.SH NOTES
+.SS Permissions of new files
+They are those that the client asks for, less the umask of the daemon.
+With the usual umask of 022, a group never gets the permission to write.
+Set
+.B UMask=
+in the service to change that.
+.SS Read-only directories
+There is no setting for these.
+.B ReadOnlyPaths=
+in the service does it.
+.SS Locks
+Users behind a gateway do not see the locks of each other, as each has a daemon
+of their own.
+.SS Lost connections
+Clients have to mount again after the daemon has stopped.
+.SH SEE ALSO
+.BR apsiod.conf (5),
+.BR mount.9ps (8),
+.BR systemd.exec (5),
+.BR openssl (1)

@@ -1,0 +1,178 @@
+.TH APSIOD.CONF 5 "2026-12-23" "apsiod 0.1.0" "File Formats"
+.SH NAME
+apsiod.conf \- settings of apsiod
+.SH DESCRIPTION
+Each line has a setting:
+.IB name : " value"
+.PP
+A
+.B #
+begins a comment, at the start of a line or after a space.
+A value can not have a
+.BR # .
+There are no quotes: spaces around a value are ignored, and those within it
+belong to it.
+The file can have up to 65535 bytes.
+.PP
+.BR apsiod (8)
+does not start if it finds a mistake.
+Unknown settings, settings that are given twice, and settings without an effect
+are mistakes too, as each of them can mean that files are less protected than
+they seem to be.
+.SH WHAT TO SERVE
+.TP
+.BI listen: " endpoint"
+Where clients can connect.
+Required, and can be repeated, up to 8 times.
+.RS
+.TP
+.BI tls: address : port
+A numeric address, with brackets for IPv6, and a port.
+.B 0.0.0.0
+stands for all IPv4 addresses, and
+.B [::]
+for all of IPv6, and also of IPv4 unless
+.I /proc/sys/net/ipv6/bindv6only
+is 1.
+.TP
+.BI unix: path
+A socket on this computer.
+A socket that a killed daemon has left is replaced.
+.TP
+.B systemd
+The socket that systemd passes to the service, which has to be a single Unix
+socket.
+.PP
+There is no endpoint without encryption for the network.
+.RE
+.TP
+.BI share: " name directory"
+Serve
+.I directory
+as
+.IR name ,
+which is what clients mount, such as
+.IB host :/ name\fR.
+Required, and can be repeated, up to 64 times.
+The name can not have spaces or slashes.
+The directory is an absolute path, or begins with
+.BR ~ ,
+which is the home directory of the user that runs the daemon.
+.TP
+.BI forward: " directory"
+Be a gateway: instead of serving files, pass the connection of each user to the
+Unix socket in
+.I directory
+that has the name of the user.
+This can not be used with
+.BR share ,
+and only with
+.B tls
+endpoints.
+Nobody but root may be able to change the directory, as whoever puts a socket
+there gets the connections of that user.
+.SH WHO CAN CONNECT
+Only the user that runs the daemon is let in, except by a gateway.
+These settings say how a client shows that it is this user.
+.TP
+.BI auth: " mechanism\fR[\fB,\fImechanism\fR]"
+Required.
+Each has to fit an endpoint, and each endpoint needs its mechanism.
+.RS
+.TP
+.B certificate
+For
+.B tls
+endpoints: by the certificate of the client.
+.TP
+.B local
+For
+.B unix
+and
+.B systemd
+endpoints: the kernel tells which user is on the other side.
+Root is let in to act for the user, as it has to mount for them.
+.TP
+.B gateway
+For
+.B unix
+and
+.B systemd
+endpoints: the client was verified by a gateway, which runs as
+.BR gateway-user .
+.RE
+.TP
+.BI gateway-user: " account"
+Account of the gateway.
+It is trusted to know who a client is, so nothing else may run as this account.
+Required with
+.BR "auth: gateway" .
+.TP
+.BI tls-user-ca: " file"
+Certificates of the authorities that sign those of users.
+Use authorities of your own, not those of public web sites.
+A
+.B tls
+endpoint needs this or
+.BR tls-pinned-keys .
+.TP
+.BI tls-user-domain: " domain"
+Domain of the email address in the certificate of a user.
+With
+.BR example.org ,
+the certificate for alice@example.org is that of the user alice.
+Required with
+.BR tls-user-ca .
+.TP
+.BI tls-revoked: " file"
+Lists of certificates that are not valid any more, one from each authority.
+Once a list has expired, all certificates of that authority are refused, so renew
+it in time.
+.TP
+.BI tls-pinned-keys: " file"
+Users known by their public key, for whom no authority is needed.
+Each line has the SHA-256 of a public key in DER format, in hexadecimal digits,
+a space, and the name of the user.
+Such a key is accepted even after its certificate has expired.
+Remove the line to refuse it.
+.SH IDENTITY OF THE SERVER
+A
+.B tls
+endpoint needs both.
+.TP
+.BI tls-certificate: " file"
+Certificate of this server in PEM format, followed by those of its issuers.
+.TP
+.BI tls-key: " file"
+Its private key in PEM format, without a passphrase.
+The daemon has to be able to read it, but not everybody: a file that is
+accessible to users other than its owner and group is refused.
+.PP
+All files are absolute paths.
+.SH LIMITS
+.TP
+.BI max-clients: " number"
+Most connections to one endpoint at a time, from 1 to 65535, by default 32.
+.TP
+.BI memory-mib: " number"
+Most memory for messages, for all connections together, from 16 to 1048576 MiB,
+by default 256.
+.SH EXAMPLE
+.EX
+listen: tls:[::]:5640
+share: home /home/alice
+auth: certificate
+tls-certificate: /etc/apsiod/server.crt
+tls-key: /etc/apsiod/server.key
+tls-user-ca: /etc/apsiod/users-ca.crt
+tls-user-domain: example.org
+.EE
+.PP
+The files
+.I gateway.conf
+and
+.I users.conf
+in the documentation of the package are examples for several users.
+.SH SEE ALSO
+.BR apsiod (8),
+.BR mount.9ps (8)

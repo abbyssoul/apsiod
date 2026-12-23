@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Dependencies built from source here are tested in their own CI, so skip their tests.
+  SKIP_TESTS: -c "lib*/*:tools.build:skip_test=True"
+
+jobs:
+  # Build the Conan package and run the unit tests.
+  build:
+    name: ${{ matrix.config.name }} C++${{ matrix.cppstd || 17 }} ${{ matrix.build_type }}
+    runs-on: ${{ matrix.config.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: x86_64 GCC,   runner: ubuntu-24.04,     cc: gcc,   cxx: g++ }
+          - { name: x86_64 Clang, runner: ubuntu-24.04,     cc: clang, cxx: clang++ }
+          - { name: arm64 GCC,    runner: ubuntu-24.04-arm, cc: gcc,   cxx: g++ }
+        build_type: [Release]
+        include:
+          - config: { name: x86_64 GCC, runner: ubuntu-24.04, cc: gcc, cxx: g++ }
+            build_type: Debug
+          # The newest standard the project targets, on each compiler family
+          - config: { name: x86_64 GCC, runner: ubuntu-24.04, cc: gcc, cxx: g++ }
+            build_type: Release
+            cppstd: 23
+          - config: { name: x86_64 Clang, runner: ubuntu-24.04, cc: clang, cxx: clang++ }
+            build_type: Release
+            cppstd: 23
+    env:
+      CC: ${{ matrix.config.cc }}
+      CXX: ${{ matrix.config.cxx }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install conan==2.34.0
+      - run: conan profile detect --force
+
+      - name: Cache Conan packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.conan2/p
+          key: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-${{ matrix.cppstd || 17 }}-${{ matrix.build_type }}-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
+
+      - name: Export pinned dependencies
+        run: bash ci/export-deps.sh
+
+      - name: Build, test and package
+        run: >
+          eval conan create . --build=missing --build="apsiod/*" "$SKIP_TESTS"
+          -s build_type=${{ matrix.build_type }} -s compiler.cppstd=${{ matrix.cppstd || 17 }}
+
+  # The daemon with real clients, and AddressSanitizer and UndefinedBehaviorSanitizer.
+  integration:
+    name: Integration tests with sanitizers
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install conan==2.34.0 ninja==1.12.1
+      - run: conan profile detect --force
+      - run: bash ci/export-deps.sh
+      - run: ./configure --enable-debug --enable-sanitizer
+      - run: make test CONAN_FLAGS="$SKIP_TESTS"
+      - run: make test-integration CONAN_FLAGS="$SKIP_TESTS"
+
+      - name: Check the services and the manual pages
+        run: |
+          mkdir units && cp systemd/apsiod-user@.socket "units/apsiod-user@$USER.socket"
+          for unit in apsiod@.service apsiod-user@.service apsiod-gateway.service; do
+            sed "s|ExecStart=[^ ]*|ExecStart=$PWD/build/Debug/bin/apsiod|" "build/Debug/$unit" > "units/${unit/@/@$USER}"
+          done
+          systemd-analyze verify --man=no units/*
+          for page in man/*; do test -z "$(man --warnings -l "$page" 2>&1 > /dev/null)"; done

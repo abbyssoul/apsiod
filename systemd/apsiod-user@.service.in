@@ -1,0 +1,42 @@
+# Serves the files of one user to those who connect through the gateway. Its socket starts it: enable
+# apsiod-user@alice.socket. All users have the settings in /etc/apsiod/users.conf
+[Unit]
+Description=9P file server for %i, behind the gateway
+Documentation=man:apsiod(8) man:apsiod.conf(5)
+# Nobody goes on using files after the socket was stopped
+PartOf=apsiod-user@%i.socket
+
+[Service]
+Type=notify
+User=%i
+ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/apsiod --config /etc/apsiod/users.conf
+Sockets=apsiod-user@%i.socket
+Restart=on-failure
+RestartSec=5
+# Mistakes in the settings do not go away by themselves
+RestartPreventExitStatus=78
+# Every file that a client uses takes one or two
+LimitNOFILE=524288
+
+# It never needs more rights than those of the user
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+# To share a directory read-only: ReadOnlyPaths=
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

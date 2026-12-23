@@ -1,0 +1,48 @@
+# Accepts the connections of all users from the network, and passes them to apsiod-user@<name>.socket
+[Unit]
+Description=9P gateway for all users
+Documentation=man:apsiod(8) man:apsiod.conf(5)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+User=apsiod
+Group=apsiod
+ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/apsiod --config /etc/apsiod/gateway.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Mistakes in the settings do not go away by themselves
+RestartPreventExitStatus=78
+LimitNOFILE=524288
+
+# It needs its settings and certificates, the network, and the sockets of the users
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

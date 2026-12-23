@@ -1,0 +1,23 @@
+# All but main(), for the tests
+add_library(${PROJECT_NAME}_core STATIC
+        config.cpp
+        daemon.cpp
+        serviceManager.cpp
+    )
+target_include_directories(${PROJECT_NAME}_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(${PROJECT_NAME}_core PUBLIC libapsio::libapsio PRIVATE libkvic::libkvic)
+
+add_executable(${PROJECT_NAME} main.cpp)
+target_link_libraries(${PROJECT_NAME} PRIVATE
+        ${PROJECT_NAME}_core
+        libclime::libclime
+        libkvic::libkvic
+        -Wl,-z,relro,-z,now
+    )
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+        APSIOD_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        APSIOD_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        APSIOD_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    )
+
+install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})

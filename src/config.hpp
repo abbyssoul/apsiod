@@ -1,0 +1,127 @@
+/*
+ *  Copyright 2026 Ivan Ryabov
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ */
+/*******************************************************************************
+ * apsiod: configuration file
+ *	@file		config.hpp
+ *	@brief		What an administrator can set, and how the text of a file becomes that.
+ ******************************************************************************/
+#pragma once
+#ifndef APSIOD_CONFIG_HPP
+#define APSIOD_CONFIG_HPP
+
+#include <solace/dialstring.hpp>
+#include <solace/result.hpp>
+#include <solace/stringView.hpp>
+
+#include <iosfwd>
+
+
+namespace apsiod {
+
+/// A few values, stored in place.
+template <typename T, Solace::uint32 Capacity>
+struct ShortList {
+	/// @return False if the list is full.
+	[[nodiscard]]
+	bool add(T value) noexcept {
+		if (_size == Capacity) {
+			return false;
+		}
+		_values[_size++] = value;
+		return true;
+	}
+
+	T const* begin() const noexcept { return _values; }
+	T const* end() const noexcept { return _values + _size; }
+
+	Solace::uint32 size() const noexcept { return _size; }
+	bool		   empty() const noexcept { return _size == 0; }
+
+private:
+	T			   _values[Capacity]{};
+	Solace::uint32 _size{0};
+};
+
+
+/// A directory of this host, and the name that clients attach to.
+struct Share {
+	Solace::StringView name;
+	Solace::StringView directory;  //!< An absolute path, or "~" or "~/..." for the home directory of the user
+};
+
+
+/// Files of TLS endpoints, as absolute paths. Those that are not set are empty.
+struct TlsFiles {
+	Solace::StringView certificate;
+	Solace::StringView key;
+	Solace::StringView userAuthorities;
+	Solace::StringView userDomain;  //!< Not a file: domain of the email addresses in certificates
+	Solace::StringView revoked;
+	Solace::StringView pinnedKeys;
+};
+
+
+/**
+ * Settings of the daemon. All text is a view of what was parsed, and lives as long as that.
+ *
+ * It either serves the shares to the user that runs it, or is a gateway, which passes the connections of all users to
+ * daemons that do.
+ */
+struct Config {
+	static constexpr Solace::uint32 MaxEndpoints = 8;
+	static constexpr Solace::uint32 MaxShares	 = 64;
+
+	ShortList<Solace::DialString, MaxEndpoints> endpoints;
+	ShortList<Share, MaxShares>					shares;
+
+	bool usesSystemdSocket{false};  //!< "listen: systemd"
+
+	bool			   acceptsCertificates{false};  //!< "auth: certificate"
+	bool			   acceptsLocalUsers{false};  //!< "auth: local"
+	bool			   acceptsGateway{false};  //!< "auth: gateway"
+	Solace::StringView gatewayUser;  //!< Account that a gateway runs as
+	TlsFiles		   tls;
+
+	Solace::StringView forwardTo;  //!< Directory with a socket for each user, if this is a gateway
+
+	Solace::uint16 maxClients{32};
+	Solace::uint32 memoryMiB{256};
+
+	bool isGateway() const noexcept { return !forwardTo.empty(); }
+};
+
+
+/// Why a text is not a valid configuration.
+struct Problem {
+	Solace::uint32		  line{0};  //!< From 1, or 0 if it is not about one line
+	Solace::StringView	  key;  //!< Setting it is about, or empty
+	Solace::StringLiteral reason;
+};
+
+std::ostream& operator<< (std::ostream& out, Problem const& problem);
+
+
+/**
+ * Parse and check a configuration. Everything that would leave a server less protected than its administrator thinks is
+ * a problem: an unknown setting, one that has no effect, one that is given twice, or a missing one. Files are not
+ * looked at.
+ * @param text Text of a configuration file. The result refers to it.
+ */
+[[nodiscard]]
+Solace::Result<Config, Problem> parseConfig(Solace::StringView text) noexcept;
+
+}  // End of namespace apsiod
+#endif  // APSIOD_CONFIG_HPP
