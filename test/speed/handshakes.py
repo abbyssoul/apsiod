@@ -26,6 +26,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 
 GENERIC, GENL_ID_CTRL, CTRL_CMD_GETFAMILY = 16, 16, 3
 SOL_NETLINK, NETLINK_ADD_MEMBERSHIP = 270, 1
@@ -101,7 +102,7 @@ def serve(family, files):
         return
     descriptor = number(request[1])
     connection = socket.socket(fileno=os.dup(descriptor))
-    status = 0
+    status, start = 0, time.perf_counter()
     try:
         shake_hands(connection, number(request[3]) == SERVER_HELLO, files)
     except (OSError, ssl.SSLError) as error:
@@ -111,6 +112,7 @@ def serve(family, files):
     if not status:
         body += attribute(3, struct.pack("=I", 1))
     netlink.call(family, DONE, body)
+    print(f"handshake: {time.time():.3f}, took {(time.perf_counter() - start) * 1000:.1f} ms", flush=True)
     os.close(descriptor)
 
 

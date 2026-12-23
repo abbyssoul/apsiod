@@ -16,11 +16,12 @@
 
 Works with any file system: it is given the commands that mount and unmount it. It mounts anew before everything that
 reads, so that the client has nothing in memory. The server keeps what it has, so this measures the protocol, the
-network and the processors, but not the disk. Run it as root:
+network and the processors, but not the disk: for that, --cold empties the memory of the server. Run it as root:
 
   speed.py --user alice --mount 'mount -t nfs4 server:/ /mnt' --unmount 'umount /mnt' /mnt/alice
 
-The results are lines of "<test> <number> <unit>".
+The results are lines of "<test> <number> <unit> busy <processors>". With --server, a command that starts a shell
+there, the busy processors of the server follow.
 """
 
 import argparse
@@ -36,11 +37,39 @@ BLOCK = 1 << 20
 READERS = 4
 
 
-def processor_seconds():
-    """Time that all processors were busy, in seconds."""
-    with open("/proc/stat", encoding="ascii") as stat:
-        ticks = [int(value) for value in stat.readline().split()[1:9]]
+def busy_seconds(line):
+    """Time that all processors were busy, in seconds, from the first line of /proc/stat."""
+    ticks = [int(value) for value in line.split()[1:9]]
     return (sum(ticks) - ticks[3] - ticks[4]) / os.sysconf("SC_CLK_TCK")
+
+
+def processor_seconds():
+    with open("/proc/stat", encoding="ascii") as stat:
+        return busy_seconds(stat.readline())
+
+
+class Shell:
+    """One shell for all commands on the server, as logging in for each would keep its processors busy."""
+
+    def __init__(self, command):
+        # pylint: disable-next=consider-using-with
+        self.process = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def ask(self, command):
+        """Run a command that prints one line, and return that."""
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            sys.exit(f"the shell on the server has ended before: {command}")
+        return line
+
+    def empty_memory(self):
+        if self.ask("sync; echo 3 > /proc/sys/vm/drop_caches && echo done || echo failed") != "done\n":
+            sys.exit("cannot empty the memory of the server")
+
+    def busy(self):
+        return time.perf_counter(), busy_seconds(self.ask("head -n 1 /proc/stat"))
 
 
 def in_parallel(count, work):
@@ -205,6 +234,8 @@ def main():
     parser.add_argument("directory", help="where the user can write, below the mount point")
     parser.add_argument("--mount", required=True, help="command that mounts")
     parser.add_argument("--unmount", required=True, help="command that unmounts")
+    parser.add_argument("--server", default="", help="command that starts a shell on the server, as root")
+    parser.add_argument("--cold", action="store_true", help="empty the memory of the server before each test")
     parser.add_argument("--user", type=int, required=True, help="user id that uses the files")
     parser.add_argument("--size", type=int, default=256, help="MiB in large files")
     parser.add_argument("--files", type=int, default=1000, help="number of small files")
@@ -232,6 +263,7 @@ def main():
             work()
         in_parallel(1, child)
 
+    server = Shell(options.server or "sh")
     run(options.mount)
     try:
         as_user(lambda: os.mkdir(directory))
@@ -241,6 +273,8 @@ def main():
             if fresh:
                 run(options.unmount)
                 run(options.mount)
+            if options.cold:
+                server.empty_memory()
 
             def measure(test=getattr(tests, name), name=name):
                 busy, start = processor_seconds(), time.perf_counter()
@@ -248,9 +282,12 @@ def main():
                 seconds = time.perf_counter() - start
                 busy = processor_seconds() - busy
                 print(f"{options.label}{name} {convert(amount, unit, seconds):.1f} {unit} busy {busy / seconds:.2f}",
-                      flush=True)
+                      end="", flush=True)
 
+            start, busy_before = server.busy()
             as_user(measure)
+            end, busy_after = server.busy()
+            print(f" server {(busy_after - busy_before) / (end - start):.2f}" if options.server else "", flush=True)
     finally:
         as_user(lambda: shutil.rmtree(directory, ignore_errors=True))
         run(options.unmount)

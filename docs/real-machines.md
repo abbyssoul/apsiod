@@ -1,6 +1,7 @@
 # Plan: measuring on real machines
 
-**Status:** a plan, December 2026. Nothing here has been run. The [comparison with NFS](nfs-comparison.md) is from one
+**Status:** a plan, December 2026. The scripts are written and rehearsed in a virtual machine, but nothing here has been
+measured. The [comparison with NFS](nfs-comparison.md) is from one
 virtual machine with files in memory. This is about what that leaves open: two computers, a real network, a real disk.
 
 ## Questions
@@ -20,9 +21,11 @@ Any answer is a result. "Faster than NFS" may be claimed for what question 1 and
 | Files | one directory on the normal disk, for both servers | nothing |
 | 9P | apsiod on port 5640, as an account for this purpose | `fuse9p`, `mount.9ps` |
 | NFS | kernel, 4.2 only, port 2049 | kernel |
-| NFS with mTLS | `ktls-utils` | `ktls-utils` |
+| NFS with mTLS | `test/speed/handshakes.py` | `test/speed/handshakes.py` |
 
 - **The same directory** is served by both, one after the other, never while the other is measured.
+- **Nothing is installed on the server.** NFS is the one of its kernel, with `exports.py` and `handshakes.py` in place of
+  `nfs-utils` and `ktls-utils`. They only answer the kernel at the start of a connection: the data does not pass them.
 - **The same certificates**, made for this and valid for a few days. Their private authority stays on the client.
 - **NFS keeps its defaults**, `sync` above all. With `async` it would answer before data is on the disk.
 - **The server's network is not slowed down** to simulate distance, as other services use it. Wi-Fi is the slow network.
@@ -30,7 +33,9 @@ Any answer is a result. "Faster than NFS" may be claimed for what question 1 and
 ### Safety
 
 - NFS without Kerberos believes the client about who the user is. So the export is only this one directory, for the
-  address of the client, with `root_squash`. Restrict port 2049 in the firewall as well.
+  address of the client, with `root_squash`.
+- `server-up` refuses if NFS is served there already. It adds its own table to the firewall, which lets only the client
+  in, so nothing else has to be changed for that.
 - NFS 3 is off, and with it `rpcbind` and its ports.
 - No reboot, no kernel update, and no upgrade of other packages. Stop if installing something would need one.
 - Dropping the server's caches slows its other services for a moment. Do it only on a server where that is fine.
@@ -43,11 +48,10 @@ Any answer is a result. "Faster than NFS" may be claimed for what question 1 and
 
 1. Push libapsio and move the pin of `ci/export-deps.sh`. Otherwise the server does not know `9P2000.L+ordered`, and the
    client falls back to one request at a time.
-2. Write `test/speed/real.sh` with three commands. `server-up` and `server-down` run on the server, and the second
-   undoes all that the first did. `measure` runs on the client, and leaves out what is not installed. It also has to
-   read the processor time of the server, which `speed.py` does not do yet.
-3. Try all three in the virtual machine, with the two network namespaces as the two computers. Check that nothing is
-   left after `server-down`.
+2. Done: `test/speed/real.sh`. `server-up` and `server-down` run on the server, and the second undoes all that the first
+   did, and compares the ports, mounts, firewall and modules with before. `measure` runs on the client.
+3. Done: `test/speed/rehearse.sh` tries all of it in the virtual machine, with two network namespaces as the two
+   computers. Not covered there: `ssh` as `ON_SERVER`, `iperf3`, and a real SFTP server.
 
 ### 2. Look, change nothing
 

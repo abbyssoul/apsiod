@@ -14,9 +14,10 @@
 #  limitations under the License.
 """Tell the NFS server of the kernel which directory everyone may use: a tiny exportfs and mountd, for measurements.
 
-The kernel asks, and this answers. It is for a virtual machine that has no NFS tools: it lets in every client.
+The kernel asks, and this answers. It is for measurements on machines without NFS tools. It lets in
+every client, or only the one with the given address, whose root is then nobody here.
 
-  exports.py <directory> [async]
+  exports.py <directory> [async] [client=<address>]
 """
 
 import os
@@ -26,13 +27,15 @@ import sys
 EXPIRY = 2**31 - 1
 # Without subtree checks, as is the default of exportfs, and with a fixed id as the root of NFSv4
 FLAGS = 0x0400 | 0x2000 | 0x0002
+ROOT_SQUASH = 0x0004
 ASYNC = 0x0010
 FSID_NUM = "1"
 
 
-def answer(cache, words, directory, flags):
+def answer(cache, words, directory, flags, client):
     if cache == "auth.unix.ip":
-        return f"{words[0]} {words[1]} {EXPIRY} everyone\n"
+        known = client in ("", words[1].removeprefix("::ffff:"))
+        return f"{words[0]} {words[1]} {EXPIRY}{' everyone' if known else ''}\n"
     if cache == "nfsd.fh":
         known = words[1] == FSID_NUM
         return f"{words[0]} {words[1]} {words[2]} {EXPIRY}{' ' + directory if known else ''}\n"
@@ -43,6 +46,9 @@ def answer(cache, words, directory, flags):
 def main():
     directory = sys.argv[1]
     flags = FLAGS | (ASYNC if "async" in sys.argv[2:] else 0)
+    client = "".join(word.removeprefix("client=") for word in sys.argv[2:] if word.startswith("client="))
+    if client:
+        flags |= ROOT_SQUASH
     poll = select.poll()
     channels = {}
     for cache in ("auth.unix.ip", "nfsd.fh", "nfsd.export"):
@@ -54,7 +60,7 @@ def main():
         for channel, _ in poll.poll():
             question = os.read(channel, 8192).decode().split()
             if question:
-                os.write(channel, answer(channels[channel], question, directory, flags).encode())
+                os.write(channel, answer(channels[channel], question, directory, flags, client).encode())
 
 
 if __name__ == "__main__":
