@@ -60,7 +60,8 @@ apsiod: watch for OpenSSL's security releases, and build and install it again af
 
 - Users behind a gateway do not see the locks of each other.
 - Users have certificates or keys. There are no passwords.
-- It is slower than NFS for many small files, see the [comparison](docs/nfs-comparison.md).
+- With the Linux kernel's 9P client, it is slower than NFS for many small files, see the
+  [comparison](docs/nfs-comparison.md).
 - Clients do not reconnect: they mount again after a restart of the server.
 
 ## Contributing

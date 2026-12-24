@@ -64,6 +64,8 @@ Be a gateway: instead of serving files, pass the connection of each user to the
 Unix socket in
 .I directory
 that has the name of the user.
+With TLS in the kernel, the daemon at that socket gets the connection itself.
+Otherwise the gateway stays in between, and copies.
 This can not be used with
 .BR share ,
 and only with
@@ -149,6 +151,16 @@ The daemon has to be able to read it, but not everybody: a file that is
 accessible to users other than its owner and group is refused.
 .PP
 All files are absolute paths.
+.SH ENCRYPTION
+.TP
+.BR tls-kernel: " yes" | no
+Whether the kernel may encrypt and decrypt, instead of OpenSSL, by default yes.
+It does so if its module
+.B tls
+is loaded, which the services take care of, and if OpenSSL was built for it.
+Then large reads go from the disk to the network without a copy, and a gateway
+hands connections over instead of copying what they carry.
+The log tells for each connection who encrypts.
 .SH LIMITS
 .TP
 .BI max-clients: " number"

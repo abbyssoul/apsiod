@@ -175,7 +175,8 @@ makePolicy(Config const& config, std::string const& userName, bool isLocal) {
 }
 
 apsio::TlsConfig
-toTlsConfig(TlsFiles const& files) {
+toTlsConfig(Config const& config) {
+	auto const&		  files = config.tls;
 	apsio::TlsConfig tls{};
 	tls.certificateChainFile = toString(files.certificate);
 	tls.privateKeyFile		 = toString(files.key);
@@ -183,6 +184,7 @@ toTlsConfig(TlsFiles const& files) {
 	tls.userDomain			 = toString(files.userDomain);
 	tls.revocationListFile	 = toString(files.revoked);
 	tls.pinnedKeysFile		 = toString(files.pinnedKeys);
+	tls.usesKernel			 = !config.usesKernelTls || *config.usesKernelTls;
 
 	return tls;
 }
@@ -299,6 +301,13 @@ Daemon::listen(Config const& config, DialString const& endpoint, Optional<int> i
 	settings.maxConnections = config.maxClients;
 	settings.maxFids		= MaxFids;
 	settings.forwardTo		= toString(config.forwardTo);
+	if (isLocal) {
+		auto gateway = findGateway(config);
+		if (!gateway) {
+			return gateway.moveError();
+		}
+		settings.gatewayUid = gateway.moveResult();
+	}
 	if (inheritedSocket) {
 		settings.inheritedSocket = mv(inheritedSocket);
 	} else if (isLocal) {
@@ -307,7 +316,7 @@ Daemon::listen(Config const& config, DialString const& endpoint, Optional<int> i
 		if (auto checked = checkKeyFile(_keyFile); !checked) {
 			return checked;
 		}
-		settings.tls = toTlsConfig(config.tls);
+		settings.tls = toTlsConfig(config);
 	}
 
 	auto listener = _server.listen(endpoint, mv(settings), *this);

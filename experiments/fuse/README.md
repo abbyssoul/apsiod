@@ -16,6 +16,9 @@ It speaks 9P2000.L over TLS. It is fast only with a server that promises to keep
 - **It lists directories with attributes**, as one batch of requests for all files.
 - **It remembers** names and attributes for 3 seconds. Opening a file asks the server again, and drops the remembered
   content if the file has changed. This is the "close to open" of NFS.
+- **It watches for an answer** before it sleeps, for up to 1 ms, when only one or two operations wait and the server is
+  usually quicker than that. Waking a processor from its sleep takes 0.1 ms and more on a laptop. Asleep, the client
+  needed another thread to be woken for each answer.
 - **It guesses**: when looking up files was followed by opening them, it opens the next ones during the lookup.
 
 ## Build and run
@@ -33,6 +36,7 @@ fusermount3 -u ~/mnt
 | `--sync-on-close` | Have the server put a file on its disk when it is closed, as NFS does |
 | `--no-ordered` | Do not ask the server to keep requests in order, and send one at a time |
 | `--timeout=S` | How long to remember names and attributes |
+| `--spin=US` | Microseconds to watch for an answer before sleeping, 1000 by default, 0 for never |
 | `--window=N` | Blocks to read ahead, 0 for none |
 | `--no-batch`, `--no-prefetch`, `--no-write-behind`, `--no-known-names`, `--no-open-ahead` | Do without one of the ideas, to measure it |
 

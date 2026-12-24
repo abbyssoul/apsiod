@@ -4,6 +4,9 @@ Description=9P file server for %i
 Documentation=man:apsiod(8) man:apsiod.conf(5)
 Wants=network-online.target
 After=network-online.target
+# TLS in the kernel is quicker, but the daemon has no right to load the module. Without it, all still works
+Wants=modprobe@tls.service
+After=modprobe@tls.service
 
 [Service]
 Type=notify

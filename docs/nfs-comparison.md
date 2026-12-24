@@ -2,7 +2,9 @@
 
 Measured in December 2026, with apsiod 0.1.0 and the NFS server of Linux 6.17. **With the 9P client of the Linux kernel,
 apsiod is not faster than NFS. With an [experimental client](#a-client-that-does-not-wait), it is as fast or faster in
-most tests on a 1 Gb/s network.** The next sections are about the kernel's client.
+most tests on a 1 Gb/s network**, also [between two real computers](#two-real-computers). NFS is faster at writing one
+large file, and with 16 programs that read small blocks. The next sections are about the kernel's client, in a virtual
+machine.
 
 Several programs that use large files get about the same speed on a 1 Gb/s network. One program gets 70 to 75% of
 it, and work with many small files takes 4 to 40 times as long.
@@ -154,14 +156,148 @@ For those who use the kernel's client, changes in the relay of `mount.9ps` would
 needs 0.5 to 0.8 ms for a `stat`, and NFS 0.005 ms when it has asked before. libapsio's
 [proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/fewer-round-trips.md) compares the options.
 
+## Two real computers
+
+A laptop and a server with an NVMe disk, both wired with 1 Gb/s through the normal network, with a round trip of 0.55 ms.
+Medians of five rounds of `test/speed/real.sh`, with the range in brackets. Before each test, the memory of client **and
+server** was emptied. "Synced" is again the fair comparison with NFS. Bold is the faster one of "NFS, mTLS" and "Trial,
+synced", where their ranges do not overlap and the medians differ by more than 2%.
+
+| | NFS | NFS, mTLS | Trial, synced | Trial | Kernel's 9P |
+| --- | --- | --- | --- | --- | --- |
+| Write a large file, MB/s | 108 | **108** (107-108) | 104 (102-105) | 104 | 84 |
+| Read a large file, MB/s | 116 | 115 (115-116) | 116 (116-116) | 116 | 92 |
+| Write 4 at once, MB/s | 110 | 110 (109-110) | 111 (111-112) | 111 | 106 |
+| Read 4 at once, MB/s | 116 | 116 (115-116) | 116 (109-116) | 116 | 109 |
+| Read 4 KiB somewhere in a file | 0.51 ms | 0.57 ms (0.53-0.80) | 0.79 ms (0.74-0.80) | 0.69 ms | 0.63 ms |
+| The same, by 16 programs | 16600 /s | 16600 /s (15300-16900) | 15200 /s (14700-15600) | 15700 /s | 15600 /s |
+| Attributes of a file, again | 0.004 ms | 0.004 ms (0.004-0.006) | **0.002 ms** (0.001-0.003) | 0.003 ms | 3.0 ms |
+| Create a file of 4 KiB | 2.8 ms | 2.9 ms (2.8-3.5) | **2.5 ms** (2.5-2.6) | 1.3 ms | 6.8 ms |
+| Open and read one | 0.86 ms | 0.97 ms (0.94-1.46) | 0.95 ms (0.79-1.07) | 0.81 ms | 6.6 ms |
+| List a tree with attributes, per file | 0.24 ms | 0.29 ms (0.26-0.31) | **0.07 ms** (0.06-0.07) | 0.07 ms | 4.4 ms |
+| Remove a file | 1.7 ms | 1.8 ms (1.7-2.1) | **0.95 ms** (0.84-1.14) | 0.95 ms | 4.1 ms |
+| Unpack with `tar`, per file | 4.5 ms | 4.6 ms (4.5-5.3) | **3.3 ms** (3.0-3.5) | 1.5 ms | 9.9 ms |
+| Search with `grep`, per file | 1.1 ms | 1.2 ms (1.1-1.5) | 0.96 ms (0.85-1.16) | 0.96 ms | 5.0 ms |
+
+What the network and the disk do without a file server:
+
+| | Large file, write / read |
+| --- | --- |
+| Network alone | 113 / 117 MB/s |
+| SFTP, one run | 108 / 111 MB/s |
+| Disk alone, on the server | 3571 / 2567 MB/s |
+
+- **Work with many small files is faster than NFS with mTLS**, with the same promise about the disk: `tar` takes about
+  30% less time, removing about 45%, listing about 75%. Creating takes about 15% less.
+- **One reader of small blocks is slower**, by about 0.2 ms for each. The ranges overlap, but NFS was faster in all ten
+  rounds of this run and the next. The reason was found later, see [below](#where-the-time-of-a-small-read-went).
+- **One writer of a large file is 3 to 4% slower.** Otherwise large files are as fast as the network, with each of them.
+  SFTP is close to that too.
+- **Opening and searching** are not clearly different: the ranges overlap.
+- **With the server's memory not emptied**, in a second run of only these two, the picture is the same, the trial first:
+  `tar` 4.0 and 5.3 ms, removing 1.3 and 2.0 ms, listing 0.07 and 0.33 ms, reading 4 KiB 0.81 and 0.63 ms. Here
+  searching is faster too, 1.1 and 1.4 ms, but for creating the ranges overlap.
+- **The server is not busy** with any of them. All its programs together used 0.39 processors while the trial wrote
+  a large file and 0.47 for NFS with mTLS, and 0.20 and 0.14 while they read one. About 0.1 of that is not theirs.
+- **Processor time of the client is not known** from this run, see [below](#the-changed-client-beside-nfs). Other
+  programs on the laptop seem to have used about 1.5 processors for a large part of the run, which hides it. They may
+  also be a reason for the wide ranges.
+
+These runs are of one pair of computers and one network. Wi-Fi and faster networks were not measured.
+
+### Where the time of a small read went
+
+Not into FUSE or 9P, but into waking up processors. An idle processor of this laptop takes 0.13 ms to wake from one
+sleep state and 1 ms from a deeper one. A read needed three wake-ups: of the thread that asks, of the thread that takes
+the answer, and of the program. Medians of 1500 reads of 4 KiB from the same server:
+
+| | Idle laptop | Processors kept awake |
+| --- | --- | --- |
+| Through the mount | 0.73 ms | 0.27 ms |
+| The same requests without FUSE, by one thread | 0.48 ms | 0.27 ms |
+| Without FUSE, with the threads of the mount | 0.70 ms | 0.33 ms |
+
+Now the thread that asks also takes the answer, and watches for it for up to 1 ms instead of sleeping. Medians of three
+rounds, synced, with the range in brackets, on the same two computers. The server's memory was not emptied:
+
+| | Before | Now |
+| --- | --- | --- |
+| Read 4 KiB somewhere in a file | 0.77 ms (0.75-0.80) | **0.41 ms** (0.39-0.42) |
+| Create a file of 4 KiB | 3.1 ms (3.0-3.1) | **2.4 ms** (2.3-2.4) |
+| Open and read one | 0.91 ms (0.89-0.94) | **0.52 ms** (0.42-0.52) |
+| Remove a file | 1.2 ms (1.1-1.4) | **0.62 ms** (0.57-0.71) |
+| Unpack with `tar`, per file | 4.0 ms (3.9-4.1) | **3.0 ms** (2.9-3.2) |
+| Search with `grep`, per file | 1.1 ms (1.0-1.2) | **0.71 ms** (0.63-0.74) |
+
+Large files are as fast as before. The laptop's processors were not busy for longer in total, as each operation ends
+sooner. With a round trip of 10 ms nothing changes, as the client does not watch then.
+
+### The changed client beside NFS
+
+The same two computers a day later, with the change above and the server's memory emptied before each test. Medians of
+five rounds, with smaller large files (256 MiB). Bold as before.
+
+| | NFS | NFS, mTLS | Trial, synced |
+| --- | --- | --- | --- |
+| Write a large file, MB/s | 109 | **106** (106-107) | 102 (101-104) |
+| Read a large file, MB/s | 116 | 114 (114-114) | 116 (116-116) |
+| Write 4 at once, MB/s | 110 | 108 (107-108) | **111** (110-111) |
+| Read 4 at once, MB/s | 116 | 114 (114-114) | 116 (116-116) |
+| Read 4 KiB somewhere in a file | 0.63 ms | 0.74 ms (0.68-0.81) | **0.52 ms** (0.43-0.53) |
+| The same, by 16 programs | 16500 /s | **15900 /s** (15600-16100) | 14500 /s (14400-15000) |
+| Create a file of 4 KiB | 3.4 ms | 3.5 ms (3.4-3.6) | **2.5 ms** (2.4-2.6) |
+| Open and read one | 1.3 ms | 1.4 ms (1.3-1.4) | **0.62 ms** (0.56-0.65) |
+| List a tree with attributes, per file | 0.39 ms | 0.39 ms (0.27-0.42) | **0.07 ms** (0.06-0.08) |
+| Remove a file | 2.1 ms | 2.1 ms (1.8-2.1) | **0.57 ms** (0.56-0.61) |
+| Unpack with `tar`, per file | 5.2 ms | 5.3 ms (5.3-5.4) | **2.8 ms** (2.8-3.0) |
+| Search with `grep`, per file | 1.4 ms | 1.6 ms (1.4-1.7) | **0.77 ms** (0.64-0.82) |
+
+- **All work with small files takes less time than with NFS**, also without encryption: from 25% less for creating to
+  80% less for listing. A single small read takes 30% less than with NFS and mTLS.
+- **NFS is still faster in two tests**: one writer of a large file by 5%, and 16 programs that read small blocks by 9%.
+- **NFS was slower for small files than on the day before**, probably as nothing else ran on the laptop this time, and NFS
+  has to wake up processors too. Then the lead is smaller on a busy computer. This was not tested.
+- **Processor time of the client**, for the same work, with whatever else runs in the background: 33% more than NFS with
+  mTLS for single small reads, 24% more for creating, 57% more for writing 4 large files at once, and 8% more for `tar`.
+  15 to 20% less for opening, searching and removing. While it watches, the client keeps one processor busy, which a
+  battery may notice. That was not measured.
+
+## Without copies
+
+A later server sends large reads from the memory of the kernel to the network without copying them, has the kernel
+encrypt, and its gateway hands each connection over to the daemon of the user. This compares it with the one before,
+both with the trial client. Everything is on one computer, without a real network, so that the processors are the limit.
+Better quartile of 10 to 20 rounds.
+
+| | Speed, before | after | Server's processor time, before | after |
+| --- | --- | --- | --- | --- |
+| Read a large file | 1380 MB/s | **1900 MB/s** | 0.72 s/GB | **0.52 s/GB** |
+| Read 4 at once | 1080 MB/s | **1410 MB/s** | 0.93 s/GB | **0.71 s/GB** |
+| Write a large file | 680 MB/s | 700 MB/s | 1.11 s/GB | 1.00 s/GB |
+| Read 4 KiB somewhere in a file | 37 us | 37 us | 17 us | 17 us |
+| Open and read a file of 4 KiB | 123 us | 120 us | 73 us | 70 us |
+| Read a large file, gateway | 1750 MB/s | **2600 MB/s** | 0.75 s/GB | **0.39 s/GB** |
+| Write a large file, gateway | 880 MB/s | **1000 MB/s** | 1.06 s/GB | **0.67 s/GB** |
+| Read 4 KiB somewhere, gateway | 31 us | **23 us** | 19 us | **10 us** |
+| Open and read 4 KiB, gateway | 71 us | 70 us | 70 us | **41 us** |
+
+- **A gateway costs nothing any more** once a client is connected.
+- **On a 1 Gb/s network, large files are not faster**, as the network was the limit already. The server has less to do.
+- **Do not compare the rows with and without a gateway:** they were measured one after the other, and the laptop slowed
+  its processors down in between. Before and after took turns, so those can be compared.
+- **The client got no faster with encryption by the kernel**, so it still uses OpenSSL. With ChaCha20, which `mount.9ps`
+  uses in the kernel, reading was half as fast on this processor.
+
 ## How it was measured
+
+This is about the virtual machine. The [plan](real-machines.md) describes the setup of the two real computers.
 
 [`test/speed`](../test/speed) has the scripts, see [CONTRIBUTING](../CONTRIBUTING.md#speed). `speed.py` also works with
 real computers: it needs only the commands that mount and unmount.
 
 - Client and server are in one virtual machine with 4 processors, in separate network namespaces. `netem` adds the
-  delay and the limit. **Two real computers were not tried**, and waking a process costs more in a virtual machine,
-  which is worse for the relay than for NFS in the kernel.
+  delay and the limit. Waking a process costs more in a virtual machine, which is worse for the relay than for NFS in
+  the kernel.
 - The files are on ext4 in memory, so disks play no role. NFS puts a file on the disk when it is closed, 9P only on
   `fsync`. With a real disk, that would slow NFS down when it creates files, but it also keeps them safer.
 - The client's memory is empty before each test, except for "again". The server's is not.
@@ -169,4 +305,4 @@ real computers: it needs only the commands that mount and unmount.
   `exportfs`, `mountd` and `tlshd`. They only take part in the mount, not in what is measured. The cipher of NFS was the
   default of OpenSSL, AES-256-GCM.
 - apsiod was used directly. Through the gateway for several users, it was about 20% slower for reading in an earlier
-  measurement, and small requests took 1.5 times as long.
+  measurement, and small requests took 1.5 times as long. [Since then](#without-copies) the gateway steps aside.

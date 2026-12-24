@@ -30,9 +30,15 @@ export_dependency() {
 }
 
 export_dependency libsolace fb406feebd8b86d06d6c0629ba5cf80ed01ba246
-export_dependency libtextparse 624d5d5fa5c639843424c59ff5aa7c44af203f13
-export_dependency libstyxe e3aaa83b77ae63cc2d7f4dc4f172225aee03e1d7
-export_dependency libkasofs 1833198d25f661707dfdcc9812bda358d821628b
-export_dependency libapsio 9aca3208ce9a3c7b826d3248e7c0fb54ee16cb6c
-export_dependency libkvic bd521c3cb90faa91dc0b81d6cf87a2c812f826d4
-export_dependency libclime c10b4875c53056ee74b6b053eb39966c6b73a387
+export_dependency libtextparse 7c9c70609d84f8a8ef9a64a442ad62672bb0b91b
+export_dependency libstyxe 379f0ae3b6a680a3780a09e747feadc084576f25
+export_dependency libkasofs 8124de2c0e017a45b21055d5787820597febf302
+export_dependency libapsio 0ffd0862f38e2a25608ec558165d4f6aa00f1d59
+export_dependency libkvic 48e4d9eed57223b99baa6b218a01ebc72f36c4f6
+export_dependency libclime b7a5b9339bcbc647b07850d220a4be2c1df59d9f
+
+# OpenSSL with TLS in the kernel, once the pinned libapsio has the script for it
+openssl="${DEPS_SOURCE:-${DEPS_WORK:-build/deps}}/libapsio/ci/export-openssl.sh"
+if [[ -f $openssl ]]; then
+    bash "$openssl"
+fi

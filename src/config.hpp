@@ -23,6 +23,7 @@
 #define APSIOD_CONFIG_HPP
 
 #include <solace/dialstring.hpp>
+#include <solace/optional.hpp>
 #include <solace/result.hpp>
 #include <solace/stringView.hpp>
 
@@ -94,6 +95,8 @@ struct Config {
 	bool			   acceptsGateway{false};  //!< "auth: gateway"
 	Solace::StringView gatewayUser;  //!< Account that a gateway runs as
 	TlsFiles		   tls;
+
+	Solace::Optional<bool> usesKernelTls;  //!< "tls-kernel": yes if it is not given
 
 	Solace::StringView forwardTo;  //!< Directory with a socket for each user, if this is a gateway
 

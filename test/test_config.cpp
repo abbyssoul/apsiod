@@ -230,6 +230,22 @@ TEST(TestConfig, tlsSettingsNeedEndpoint) {
 }
 
 
+TEST(TestConfig, kernelTlsCanBeTurnedOff) {
+	EXPECT_FALSE((*parseConfig(kValid)).usesKernelTls.isSome());
+	for (auto const isUsed : {true, false}) {
+		auto const text	  = std::string{kValid} + "tls-kernel: " + (isUsed ? "yes" : "no") + "\n";
+		auto const result = parseConfig(view(text));
+		ASSERT_TRUE(result.isOk()) << result.getError();
+		ASSERT_TRUE((*result).usesKernelTls.isSome());
+		EXPECT_EQ(isUsed, *(*result).usesKernelTls);
+	}
+
+	EXPECT_EQ("line 4: 'tls-kernel': it has to be yes or no", problemOf(std::string{kLocal} + "tls-kernel: 1\n"));
+	EXPECT_EQ("'tls-kernel': it has no effect without a tls endpoint",
+			  problemOf(std::string{kLocal} + "tls-kernel: no\n"));
+}
+
+
 TEST(TestConfig, unknownSettingIsAnError) {
 	EXPECT_EQ("line 4: 'tls-revokd': there is no such setting", problemOf(std::string{kLocal} + "tls-revokd: /crl\n"));
 	EXPECT_EQ("line 4: 'Auth': there is no such setting", problemOf(std::string{kLocal} + "Auth: local\n"));

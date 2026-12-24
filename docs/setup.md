@@ -61,6 +61,8 @@ sudo systemctl enable --now apsiod-user@alice.socket apsiod-user@bob.socket
 - **Shared directories:** each user can do what the permissions of the files allow, as if logged in. For a group,
   use a directory with the set-group-ID bit and `UMask=0002`, see [Later](#later).
 - **Logs:** `journalctl -u apsiod-gateway` shows who connects, and `journalctl -u apsiod-user@alice` the rest.
+- **Speed:** with the kernel module `tls`, which the services load, the gateway hands each connection over to the daemon
+  of its user. The log says so. Otherwise it copies all data.
 - **Changed settings:** restart `apsiod-gateway`, or `apsiod-user@alice.service`. Clients have to mount again.
 
 Nothing else may run as the account `apsiod`. The daemons of users trust it to have checked who a client is.

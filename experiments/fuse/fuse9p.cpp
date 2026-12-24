@@ -18,7 +18,8 @@
  *
  * It mounts by FUSE. Everything the kernel asks for is sent as one batch of requests, which takes one round trip, and
  * the answer goes back when the last response has arrived. Nothing here blocks: one thread takes requests from the
- * kernel, the other takes responses from the server.
+ * kernel, the other takes responses from the server. The first also takes responses if they are expected soon, as
+ * waking another thread can take longer than the server and the network do: see watch().
  *
  * Each idea can be turned off by an option, to measure what it is worth. See README.md.
  */
@@ -27,6 +28,7 @@
 #include <openssl/err.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -76,7 +78,7 @@ struct Options {
 	bool     knowNames{true};  ///< Say that a name does not exist if the whole directory is known
 	bool     openAhead{true};  ///< Open and read files while looking them up, where that was useful before
 	bool     serverChecks{true};  ///< Leave permissions to the server, instead of asking for attributes to check them
-	unsigned spin{0};          ///< Microseconds to look for a response before sleeping
+	unsigned spin{1000};       ///< Microseconds to look for a response before sleeping, 0 to sleep at once
 } options;
 
 using Clock = std::chrono::steady_clock;
@@ -224,7 +226,9 @@ public:
 		batch->requests = std::move(requests);
 		batch->responses.resize(batch->requests.size());
 		batch->done = std::move(done);
+		batch->sent = Clock::now();
 		std::lock_guard lock{state};
+		++_batches;
 		if (options.batch) {
 			if (batch->requests.size() == 1) {
 				write(prepare(batch, 0));  // No copy of what may be a large write
@@ -240,7 +244,7 @@ public:
 
 	/// Take responses until the connection ends.
 	void receive() {
-		while (receiveOne()) {}
+		while (receiveAll()) waitForData();
 		std::lock_guard lock{state};
 		_isLost = true;
 		while (!_waiting.empty()) {
@@ -248,6 +252,30 @@ public:
 			_waiting.erase(_waiting.begin());
 			complete(batch, index, Response{});
 		}
+	}
+
+	/// Look for responses without sleeping, while few requests wait and the server is usually quick. Processors that
+	/// have nothing to do sleep, and take 0.1 ms and more to wake up. With a thread that receives, that is once more for
+	/// each request. Returns when 'other' has something to read, at the latest after options.spin.
+	void watch(int other) {
+		if (_batches == 0 || _batches > FewBatches || _usualTime > options.spin) return;
+		auto const end = Clock::now() + std::chrono::microseconds{options.spin};
+		pollfd watched[] = {{_fd, POLLIN, 0}, {other, POLLIN, 0}};
+		while (_batches > 0 && Clock::now() < end) {
+			if (poll(watched, 2, 0) <= 0) continue;
+			if (watched[0].revents && !receiveAll()) return;  // The receiver notices the end as well
+			if (watched[1].revents) return;
+		}
+	}
+
+	/// Take the responses that are here. False if the connection has ended.
+	bool receiveAll() {
+		std::lock_guard lock{_receiving};
+		while (!_hasFailed && hasData()) {
+			if (!receiveOne()) _hasFailed = true;
+		}
+		if (_hasFailed) shutdown(_fd, SHUT_RDWR);  // Wakes the other thread
+		return !_hasFailed;
 	}
 
 	bool receiveOne() {
@@ -266,7 +294,6 @@ public:
 		if (found == _waiting.end()) return false;
 		auto [batch, index] = found->second;
 		_waiting.erase(found);
-		_pending = _waiting.size();
 		_freeTags.push_back(tag);
 		complete(batch, index, Response{static_cast<uint8_t>(head[4]), std::move(body)});
 		return true;
@@ -299,14 +326,15 @@ private:
 		Responses            responses;
 		size_t               received{0};
 		Done                 done;
+		Clock::time_point    sent;
 	};
-	static constexpr int Tags = 60000;
+	static constexpr int    Tags = 60000;
+	static constexpr size_t FewBatches = 2;  ///< What one program waits for, and a file that it has closed before
 
 	std::string const& prepare(std::shared_ptr<Batch> const& batch, size_t index) {
 		auto const tag = _freeTags.front();
 		_freeTags.pop_front();
 		_waiting.emplace(tag, std::make_pair(batch, index));
-		_pending = _waiting.size();
 		return batch->requests[index].finish(tag);
 	}
 
@@ -322,30 +350,49 @@ private:
 				return;
 			}
 		}
-		if (batch->received == batch->requests.size()) batch->done(batch->responses);
+		if (batch->received < batch->requests.size()) return;
+		--_batches;
+		auto const time = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - batch->sent).count();
+		_usualTime = (_usualTime * 7 + std::min<int64_t>(time, 100'000)) / 8;
+		batch->done(batch->responses);
+	}
+
+	/// Whether a response has begun to arrive. Notices the end of the connection as well.
+	bool hasData() {
+		std::lock_guard lock{_sslMutex};
+		char first;
+		size_t done = 0;
+		ERR_clear_error();
+		int const result = SSL_peek_ex(_ssl, &first, 1, &done);
+		if (result > 0) return true;
+		int const why = SSL_get_error(_ssl, result);
+		if (why != SSL_ERROR_WANT_WRITE && why != SSL_ERROR_WANT_READ) _hasFailed = true;
+		return false;
 	}
 
 	/// Wait until something can be received. Meanwhile, send what did not fit into the socket.
-	bool wait(int result) {
-		int const why = SSL_get_error(_ssl, result);
-		if (why != SSL_ERROR_WANT_WRITE && why != SSL_ERROR_WANT_READ) return false;
+	void waitForData() {
+		std::lock_guard lock{_sslMutex};
+		waitLocked();
+	}
+	void waitLocked() {
 		pollfd waited[] = {
 			{_fd, static_cast<int16_t>(POLLIN | (_unsent.empty() ? 0 : POLLOUT)), 0},
 			{_hasUnsent, POLLIN, 0}
 		};
 		_sslMutex.unlock();
-		int ready = 0;
-		if (options.spin > 0 && _pending > 0) {
-			auto const end = Clock::now() + std::chrono::microseconds{options.spin};
-			while ((ready = poll(waited, 2, 0)) == 0 && Clock::now() < end) {}
-		}
-		if (ready == 0) poll(waited, 2, -1);
+		poll(waited, 2, -1);
 		_sslMutex.lock();
 		if (waited[1].revents) {
 			eventfd_t count;
 			eventfd_read(_hasUnsent, &count);
 		}
 		if (!_unsent.empty()) _unsent.erase(0, writeSome(_unsent.data(), _unsent.size()));
+	}
+	bool wait(int result) {
+		int const why = SSL_get_error(_ssl, result);
+		if (why != SSL_ERROR_WANT_WRITE && why != SSL_ERROR_WANT_READ) return false;
+		waitLocked();
 		return true;
 	}
 
@@ -391,7 +438,10 @@ private:
 	std::vector<uint32_t> _freeFids;
 	uint32_t             _lastFid{0};
 	bool                 _isLost{false};
-	std::atomic<size_t>  _pending{0};  ///< Size of _waiting, for the receiver
+	std::mutex           _receiving;     ///< Of the thread that takes responses. Locked before 'state'
+	bool                 _hasFailed{false};  ///< Protected by _receiving
+	std::atomic<size_t>  _batches{0};    ///< Sent, and not answered completely
+	std::atomic<int64_t> _usualTime{0};  ///< Microseconds until a batch is answered
 	std::unordered_map<uint16_t, std::pair<std::shared_ptr<Batch>, size_t>> _waiting;
 };
 
@@ -1218,6 +1268,21 @@ bool attach(char const* user, char const* tree) {
 	return server->receiveOne() && isAccepted;
 }
 
+/// As fuse_session_loop does, but looks for responses of the server before it sleeps.
+int serve() {
+	fuse_buf buffer{};
+	int result = 0;
+	while (!fuse_session_exited(session)) {
+		server->watch(fuse_session_fd(session));
+		result = fuse_session_receive_buf(session, &buffer);
+		if (result == -EINTR) continue;
+		if (result <= 0) break;
+		fuse_session_process_buf(session, &buffer);
+	}
+	free(buffer.mem);
+	return result < 0 && result != -EINTR ? result : 0;
+}
+
 int fail(char const* what) {
 	fprintf(stderr, "fuse9p: %s\n", what);
 	return 1;
@@ -1319,7 +1384,7 @@ int main(int argc, char** argv) {
 		fuse_session_exit(session);
 	}};
 	receiver.detach();
-	int const result = fuse_session_loop(session);
+	int const result = serve();
 	fuse_session_unmount(session);
 	_exit(result ? 1 : 0);
 }

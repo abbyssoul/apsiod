@@ -255,6 +255,14 @@ def main():
         if subprocess.run(command, shell=True, check=False, timeout=60).returncode:
             sys.exit(f"failed: {command}")
 
+    def unmount():
+        """Try again for a while, as a desktop may look at what was mounted, which keeps it busy."""
+        for _ in range(20):
+            if not subprocess.run(options.unmount, shell=True, check=False, timeout=60).returncode:
+                return
+            time.sleep(0.25)
+        sys.exit(f"failed: {options.unmount}")
+
     def as_user(work):
         def child(_):
             os.setgroups([])
@@ -271,7 +279,7 @@ def main():
             if name not in chosen:
                 continue
             if fresh:
-                run(options.unmount)
+                unmount()
                 run(options.mount)
             if options.cold:
                 server.empty_memory()
@@ -290,7 +298,7 @@ def main():
             print(f" server {(busy_after - busy_before) / (end - start):.2f}" if options.server else "", flush=True)
     finally:
         as_user(lambda: shutil.rmtree(directory, ignore_errors=True))
-        run(options.unmount)
+        unmount()
 
 
 if __name__ == "__main__":

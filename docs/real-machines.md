@@ -1,8 +1,20 @@
 # Plan: measuring on real machines
 
-**Status:** a plan, December 2026. The scripts are written and rehearsed in a virtual machine, but nothing here has been
-measured. The [comparison with NFS](nfs-comparison.md) is from one
-virtual machine with files in memory. This is about what that leaves open: two computers, a real network, a real disk.
+**Status:** both wired runs were done on 23 December 2026, one more with a changed client on 24 December, and the server
+was put back as it was. The run over Wi-Fi was not done. The figures are in the [comparison with
+NFS](nfs-comparison.md#two-real-computers). The rest of that page is from one virtual machine with files in memory. This
+plan is about what that left open: two computers, a real network, a real disk.
+
+| Question | Answer |
+| --- | --- |
+| 1. As fast as NFS with mTLS, on a real disk? | Faster for creating (25 to 30% less time) and unpacking (45% less) many small files. One large file is written 5% slower |
+| 2. Does the lead with small files remain? | Yes: listing takes 80% less time, opening and searching about half |
+| 3. Processor time? | Server: little with all of them. Client: from 40% less to 60% more than NFS with mTLS, depending on the work |
+| 4. And SFTP? | For one large file, about as fast as all others, as the network is the limit |
+
+The answers are from the [last run](nfs-comparison.md#the-changed-client-beside-nfs). In the first, NFS was faster for
+one program that reads small blocks, for a [reason](nfs-comparison.md#where-the-time-of-a-small-read-went) that is
+fixed.
 
 ## Questions
 
@@ -96,6 +108,13 @@ With nothing in memory, no file server can beat the lower one of network and dis
    worse.
 3. If NFS is to stay, install it anew as a normal service, in the way that the machine is managed. What was set up for a
    measurement is not a permanent service: certificates that end in days, and an export for one address.
+
+## For the next time
+
+- Close other programs on the client, and look at its load before and between the runs. Only that of the server is
+  checked now, which made the client's processor time useless in the first run.
+- A desktop looks at each new mount, and keeps it busy for a moment. In the first try, the kernel's 9P client failed,
+  most likely for that reason. `speed.py` now tries to unmount for 5 seconds, which was needed twice in the full run.
 
 ## What could make it useless
 

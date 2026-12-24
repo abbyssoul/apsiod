@@ -132,6 +132,14 @@ struct Reader {
 		if (key.equals("memory-mib")) {
 			return readNumber(key, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
 		}
+		if (key.equals("tls-kernel")) {
+			auto const isYes = value.equals("yes");
+			if (!isYes && !value.equals("no")) {
+				return "it has to be yes or no";
+			}
+			config.usesKernelTls = isYes;
+			return {};
+		}
 
 		for (auto const& setting : TlsSettings) {
 			if (key.equals(setting.key)) {
@@ -307,6 +315,9 @@ findMismatch(Config const& config) noexcept {
 		if (!(config.tls.*setting.member).empty()) {
 			return Problem{0, setting.key, "it has no effect without a tls endpoint"};
 		}
+	}
+	if (config.usesKernelTls) {
+		return Problem{0, "tls-kernel", "it has no effect without a tls endpoint"};
 	}
 
 	return none;
