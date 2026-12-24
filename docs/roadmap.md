@@ -11,7 +11,7 @@ Next, most important first:
    [experimental client](../experiments/fuse/README.md) that does not wait is as fast as NFS or faster in most tests on
    a 1 Gb/s network, also between [two real computers](nfs-comparison.md#two-real-computers). Next is news about
    changes on the server, see the
-   [proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/fewer-round-trips.md).
+   [proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/change-notifications.md).
 2. **Reconnecting.** Clients lose their mount when the server restarts. A client of our own could connect again.
 3. **Read-only shares** as a setting. For now, systemd's `ReadOnlyPaths=` does it.
 4. **More ways to authenticate:** accounts with passwords (PAM) and Plan 9's dp9ik, as in

@@ -30,6 +30,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -64,6 +65,7 @@ namespace {
 constexpr uint32_t MessageSize = 1024 * 1024;
 constexpr uint32_t BlockSize = 512 * 1024;      ///< What one request reads ahead
 constexpr uint32_t WriteSize = 1020 * 1024;     ///< A whole number of pages that fits into a message
+constexpr unsigned MaxWritesBehind = 8;         ///< Of one file: how many a program does not wait for
 constexpr uint32_t NoFid = ~0U;
 constexpr uint64_t AllAttributes = 0x7ff;
 
@@ -489,6 +491,7 @@ struct Node {
 	uint64_t    lookups{0};
 	struct stat attributes{};
 	unsigned    writing{0};   ///< Requests to write without a response yet
+	std::deque<std::pair<fuse_req_t, size_t>> held;  ///< Those of them that a program still waits for, and their sizes
 	unsigned    changes{0};   ///< Counts what makes data that was read before useless
 	int         error{0};     ///< Of a write that was already reported as done
 	uint64_t    parent{0};    ///< Inode number of the directory it was looked up in
@@ -505,7 +508,7 @@ struct OpenFile {
 	bool     hasWritten{false};
 	uint64_t next{0};       ///< Where a program that reads in order goes on
 	bool     isSequential{true};
-	std::vector<std::shared_ptr<Block>> blocks;
+	std::vector<std::shared_ptr<Block>> blocks;  ///< Read ahead, or about to arrive
 };
 
 struct Entry {
@@ -810,6 +813,40 @@ void replyData(fuse_req_t request, Block const& block, uint64_t offset, size_t s
 	fuse_reply_buf(request, data.data(), data.size());
 }
 
+using Blocks = std::vector<std::shared_ptr<Block>>;
+
+/// The blocks that together have all of a range, in order, or none if a part of it was not asked for.
+Blocks findBlocks(Blocks const& blocks, uint64_t offset, size_t size) {
+	Blocks found;
+	for (auto const end = offset + size; offset < end;) {
+		auto const next = std::find_if(blocks.begin(), blocks.end(), [&](auto const& block) {
+			return block->offset <= offset && offset < block->offset + block->size;
+		});
+		if (next == blocks.end()) return {};
+		found.push_back(*next);
+		offset = (*next)->offset + (*next)->size;
+	}
+	return found;
+}
+
+/// Reply with a range from blocks that are all here. A block that is not full is the end of the file.
+void replyBlocks(fuse_req_t request, Blocks const& blocks, uint64_t offset, size_t size) {
+	std::vector<iovec> parts;
+	for (auto const& block : blocks) {
+		if (block->error) {
+			fuse_reply_err(request, block->error);
+			return;
+		}
+		auto const from = std::min<size_t>(offset - block->offset, block->data.size());
+		auto const part = block->data.substr(from, size);
+		parts.push_back({const_cast<char*>(part.data()), part.size()});
+		offset += part.size();
+		size -= part.size();
+		if (block->data.size() < block->size) break;
+	}
+	fuse_reply_iov(request, parts.data(), static_cast<int>(parts.size()));
+}
+
 void readFile(fuse_req_t request, fuse_ino_t, size_t size, off_t at, fuse_file_info* info) {
 	auto const offset = static_cast<uint64_t>(at);
 	std::lock_guard lock{state};
@@ -836,13 +873,17 @@ void readFile(fuse_req_t request, fuse_ino_t, size_t size, off_t at, fuse_file_i
 				ahead += BlockSize;
 			}
 		}
-		for (auto const& block : blocks) {
-			if (offset < block->offset || offset + size > block->offset + block->size) continue;
-			if (block->isHere) {
-				replyData(request, *block, offset, size);
-			} else {
-				block->waiting.push_back([=](Block& here) { replyData(request, here, offset, size); });
+		// Newer kernels ask for more than a block at once
+		if (auto const parts = findBlocks(blocks, offset, size); !parts.empty()) {
+			auto const missing = std::make_shared<size_t>(0);
+			for (auto const& part : parts) {
+				if (part->isHere) continue;
+				++*missing;
+				part->waiting.push_back([=](Block&) {
+					if (--*missing == 0) replyBlocks(request, parts, offset, size);
+				});
 			}
+			if (*missing == 0) replyBlocks(request, parts, offset, size);
 			return;
 		}
 		server->send(together(read(file.fid, offset, static_cast<uint32_t>(size))), [=](Responses& responses) {
@@ -959,8 +1000,12 @@ void writeFile(fuse_req_t request, fuse_ino_t inode, char const* data, size_t si
 	file.hasWritten = true;
 	++node->changes;
 	++node->writing;
-	bool const goesOn = options.writeBehind && node->writing <= 8;
-	if (goesOn) fuse_reply_write(request, size);
+	bool const goesOn = options.writeBehind;
+	if (goesOn && node->writing <= MaxWritesBehind) {
+		fuse_reply_write(request, size);
+	} else if (goesOn) {
+		node->held.emplace_back(request, size);
+	}
 	server->send(together(std::move(Request{Write}.add(file.fid).add(static_cast<uint64_t>(offset))
 			.add(static_cast<uint32_t>(size)).addData(data, size))), [=](Responses& responses) {
 		int const error = responses[0].error();
@@ -972,7 +1017,14 @@ void writeFile(fuse_req_t request, fuse_ino_t inode, char const* data, size_t si
 		} else {
 			fuse_reply_write(request, count);
 		}
-		if (--node->writing == 0) {
+		--node->writing;
+		if (!node->held.empty()) {
+			// As soon as any write is done, not this one: by then all are done, and the network has nothing to do
+			auto const [next, length] = node->held.front();
+			node->held.pop_front();
+			fuse_reply_write(next, length);
+		}
+		if (node->writing == 0) {
 			for (auto& what : std::exchange(node->written, {})) what();
 		}
 	});

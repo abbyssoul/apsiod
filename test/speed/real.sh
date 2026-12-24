@@ -30,6 +30,7 @@
 #   ACCOUNT_ID      its number, for the client
 #   CERTIFICATES    <directory>/server or <directory>/client
 #   APSIOD          the binary
+#   OTHER_APSIOD    for "server-up", if wanted: a second binary, to compare two versions. It is the system fuse-other
 #   FILES           directory on the disk to measure: server-up creates it, and server-down removes it
 #   RESULTS         file that results are added to: table.py shows them
 #   ON_SERVER       for "measure", a command that starts a shell on the server which reads commands from its input, as
@@ -43,6 +44,7 @@ here=$(dirname "$(realpath "$0")")
 state=/run/apsiod-speed
 nfsd=/proc/fs/nfsd
 tls_port=5640
+other_port=5641  # Of OTHER_APSIOD
 nfs_port=2049
 our_modules='^(nfsd|nfs_acl|lockd|auth_rpcgss|grace|sunrpc|nfs_localio|nfs_ssc|rpcsec_gss_krb5|tls)$'
 helper=
@@ -77,7 +79,7 @@ certificates() {
 # All that server-up may change, to compare before and after
 snapshot() {
 	echo "ports:"; ss -Hltn | awk '{print $4}' | sort -u
-	echo "mounts:"; awk '{print $2, $3}' /proc/self/mounts | grep -v "^/run/user" | sort
+	echo "mounts:"; awk '{print $2, $3}' /proc/self/mounts | grep -vE "^/run/(user|credentials)" | sort
 	echo "firewall:"; command -v nft > /dev/null && nft list tables 2> /dev/null
 	echo "nfsd:"; [ -e $nfsd/threads ] && cat $nfsd/threads $nfsd/versions $nfsd/nfsv4gracetime
 	echo "modules:"; awk '{print $1}' /proc/modules | grep -E "$our_modules" | sort
@@ -89,6 +91,15 @@ started_at() { sed 's/.*) //' "/proc/$1/stat" 2> /dev/null | cut -d " " -f 20; }
 start() {  # <name> <command>...: in the background, until server-down
 	setsid "${@:2}" > "$state/$1.log" 2>&1 < /dev/null &
 	echo "$! $(started_at $!)" > "$state/$1.pid"
+}
+
+# The program, or a copy if the account may not run it. Not always a copy, as no program can run from some /run
+usable() {  # <program> <name of the copy>
+	if "${as_account[@]}" test -x "$1"; then
+		realpath "$1"
+	else
+		install -m 755 "$1" "$state/$2" && echo "$state/$2"
+	fi
 }
 
 is_running() {  # <pid file>: with the time of its start, as numbers are used again
@@ -116,7 +127,8 @@ server_up() {
 	"$APSIOD" --version > /dev/null || fail "$APSIOD does not run here"
 	! pgrep -x "rpc.mountd|tlshd" > /dev/null || fail "NFS or its TLS service runs here already"
 	[ "$(cat $nfsd/threads 2> /dev/null || echo 0)" = 0 ] || fail "NFS is served here already"
-	[ -z "$(ss -Hltn "sport = :$tls_port or sport = :$nfs_port")" ] || fail "port $tls_port or $nfs_port is in use"
+	[ -z "$(ss -Hltn "sport = :$tls_port or sport = :$other_port or sport = :$nfs_port")" ] \
+		|| fail "port $tls_port, $other_port or $nfs_port is in use"
 
 	mkdir -m 711 $state || exit 1
 	declare -p SERVER CLIENT ACCOUNT FILES > $state/settings
@@ -135,8 +147,8 @@ server_up() {
 			table inet apsiod_speed {
 				chain input {
 					type filter hook input priority -10; policy accept;
-					ip saddr != $CLIENT tcp dport { $tls_port, $nfs_port } drop
-					meta nfproto ipv6 tcp dport { $tls_port, $nfs_port } drop
+					ip saddr != $CLIENT tcp dport { $tls_port, $other_port, $nfs_port } drop
+					meta nfproto ipv6 tcp dport { $tls_port, $other_port, $nfs_port } drop
 				}
 			}
 		RULES
@@ -146,7 +158,7 @@ server_up() {
 
 	install -d -m 700 -o "$ACCOUNT" $own
 	install -m 600 -o "$ACCOUNT" "$CERTIFICATES"/{ca.crt,server.crt,server.key} $own
-	install -m 755 "$APSIOD" $state/binary  # The account may not be able to read the original
+	local as_account=(setpriv --reuid "$ACCOUNT" --regid "$group" --clear-groups --no-new-privs)
 	cat > $own/apsiod.conf <<-CONF
 		listen: tls:$SERVER:$tls_port
 		share: files $FILES
@@ -156,8 +168,11 @@ server_up() {
 		tls-user-ca: $own/ca.crt
 		tls-user-domain: speed.test
 	CONF
-	start apsiod setpriv --reuid "$ACCOUNT" --regid "$group" --clear-groups --no-new-privs \
-		$state/binary --config $own/apsiod.conf
+	start apsiod "${as_account[@]}" "$(usable "$APSIOD" binary)" --config $own/apsiod.conf
+	if [ -n "${OTHER_APSIOD:-}" ]; then
+		sed "s/^listen: .*/listen: tls:$SERVER:$other_port/" $own/apsiod.conf > $own/other.conf
+		start other "${as_account[@]}" "$(usable "$OTHER_APSIOD" other-binary)" --config $own/other.conf
+	fi
 
 	modprobe -a nfsd tls
 	if ! mountpoint -q $nfsd; then
@@ -308,6 +323,7 @@ measure() {
 		[9p]="${MOUNT_9PS:-mount.9ps} $SERVER:/files $mnt -o $tls,access=any"
 		[fuse]="$fuse"
 		[fuse-sync]="$fuse --sync-on-close"
+		[fuse-other]="$fuse --sync-on-close --port=$other_port"
 	)
 
 	# Leave out what does not work here

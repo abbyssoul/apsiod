@@ -52,7 +52,7 @@ KERNEL=/path/to/vmlinuz TIMEOUT=600 \
 To include the [experimental client](experiments/fuse/README.md), add `FUSE9P=/path/to/fuse9p` and, for example,
 `SYSTEMS='nfs-mtls fuse fuse-sync 9p'` to the `export`. `compare.sh` has the list of systems.
 
-`test/speed/real.sh` does the same with two real computers. Its start explains the commands and settings, and
+`test/speed/real.sh` does the same with two real computers. With `OTHER_APSIOD`, it measures a second version as well. Its start explains the commands and settings, and
 [docs/real-machines.md](docs/real-machines.md) is the plan. `test/speed/table.py` shows the results. After changing it,
 rehearse it, which takes a minute and a half:
 

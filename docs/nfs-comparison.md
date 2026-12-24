@@ -2,7 +2,7 @@
 
 Measured in December 2026, with apsiod 0.1.0 and the NFS server of Linux 6.17. **With the 9P client of the Linux kernel,
 apsiod is not faster than NFS. With an [experimental client](#a-client-that-does-not-wait), it is as fast or faster in
-most tests on a 1 Gb/s network**, also [between two real computers](#two-real-computers). NFS is faster at writing one
+most tests on a 1 Gb/s network**, also [between real computers](#two-real-computers). NFS is faster at writing one
 large file, and with 16 programs that read small blocks. The next sections are about the kernel's client, in a virtual
 machine.
 
@@ -203,7 +203,7 @@ What the network and the disk do without a file server:
   programs on the laptop seem to have used about 1.5 processors for a large part of the run, which hides it. They may
   also be a reason for the wide ranges.
 
-These runs are of one pair of computers and one network. Wi-Fi and faster networks were not measured.
+These are figures of three computers on one network. Wi-Fi and faster networks were not measured.
 
 ### Where the time of a small read went
 
@@ -262,6 +262,40 @@ five rounds, with smaller large files (256 MiB). Bold as before.
   15 to 20% less for opening, searching and removing. While it watches, the client keeps one processor busy, which a
   battery may notice. That was not measured.
 
+### Between two servers
+
+Two other computers, wired with 1 Gb/s, with the server of [Without copies](#without-copies). Server A has a new and fast
+processor (28 threads, Linux 7.3), B an older one (8 threads, Linux 7.0). Medians of five rounds with large files of
+512 MiB. The apsiod before that change was measured in the same rounds. Bold as before.
+
+| | A serves: NFS | NFS, mTLS | Trial, synced | B serves: NFS | NFS, mTLS | Trial, synced |
+| --- | --- | --- | --- | --- | --- | --- |
+| Write a large file, MB/s | 113 | **112** | 109 | 111 | **110** | 106 |
+| Read a large file, MB/s | 116 | 115 | 116 | 117 | 115 | 116 |
+| Write 4 at once, MB/s | 114 | 112 | **115** | 112 | 111 | **114** |
+| Read 4 at once, MB/s | 116 | 115 | 116 | 117 | 116 | 116 |
+| Read 4 KiB somewhere in a file | 0.63 ms | 0.77 ms | 0.49 ms | 0.37 ms | 0.42 ms | **0.26 ms** |
+| The same, by 16 programs | 18600 /s | 17900 /s | 17300 /s | 17400 /s | 16200 /s | 16500 /s |
+| Create a file of 4 KiB | 3.1 ms | 3.2 ms | **2.0 ms** | 3.2 ms | 3.3 ms | 1.7 ms |
+| Open and read one | 1.3 ms | 1.5 ms | **0.55 ms** | 0.88 ms | 0.90 ms | **0.46 ms** |
+| List a tree with attributes, per file | 0.08 ms | 0.08 ms | 0.06 ms | 0.05 ms | 0.06 ms | 0.05 ms |
+| Remove a file | 2.0 ms | 2.0 ms | **0.65 ms** | 1.9 ms | 2.1 ms | **0.56 ms** |
+| Unpack with `tar`, per file | 4.8 ms | 5.0 ms | **2.5 ms** | 4.9 ms | 5.0 ms | **1.9 ms** |
+| Search with `grep`, per file | 1.5 ms | 1.8 ms | **0.66 ms** | 1.1 ms | 1.4 ms | **0.73 ms** |
+
+- **Small files are faster than with NFS here too**, in all rounds: `tar` takes 50 to 60% less time than with NFS and
+  mTLS, creating 40 to 50%, and a small read about 35%. Listing is not clearly different, unlike from the laptop.
+- **One writer of a large file is slower**: 3 to 4% here, and 7% with files of 2 GiB.
+- **Without copies, and with encryption by the kernel, nothing got faster or slower**, as the network is the limit. Nor
+  could the server's processor time be told apart from what else ran there: reading took about a tenth of a
+  processor. That gain needs a faster network, or many clients.
+- **The client pays for it with processor time.** With A as the client, creating takes 1.4 ms of processor time for each
+  file, against 0.26 ms with NFS and mTLS, and `tar` 4 times as much. With B or the laptop as the client, small files
+  cost about the same as with NFS, or up to 40% more. Writing large files takes 1.4 to 3 times as much on A and B.
+- **An error was found**: on Linux 7.3, the client read large files at half the speed, as it asked for everything twice.
+  That kernel asks for up to 1 MiB at once, more than the client reads ahead in one request. The figures of "B serves"
+  are from after the correction. Linux 6.17 and 7.0 are not affected, except for programs that read directly.
+
 ## Without copies
 
 A later server sends large reads from the memory of the kernel to the network without copying them, has the kernel
@@ -287,6 +321,31 @@ Better quartile of 10 to 20 rounds.
   its processors down in between. Before and after took turns, so those can be compared.
 - **The client got no faster with encryption by the kernel**, so it still uses OpenSSL. With ChaCha20, which `mount.9ps`
   uses in the kernel, reading was half as fast on this processor.
+
+## One writer of a large file
+
+NFS was a few percent faster at this on a 1 Gb/s network, while four writers at once were as fast as with NFS. So the
+server was not the limit. There were two reasons, and both are gone. The tables above were measured before that.
+
+- **The client let the network run dry.** It let a program go on until 8 writes were on their way, and then waited for
+  the answer to the last one. By then all were done. Now a program goes on with every answer.
+- **The server began to use the disk late.** The end of the file was still in memory when it was synced. Now `HostFS`
+  has the kernel begin at once with large writes.
+
+This is with a program that behaves like a cable of 1 Gb/s with a round trip of 0.55 ms, and files of 512 MiB. The most
+it can carry is 117.5 MB/s. Better quartile of 4 rounds for one writer, and of 2 for four, on a laptop with a slower
+disk than the server above:
+
+| | Before | Client changed | Client and server changed |
+| --- | --- | --- | --- |
+| Write a large file | 99 MB/s | 106 MB/s | **117 MB/s** |
+| Write 4 at once | 110 MB/s | | **117 MB/s** |
+
+- **It was not repeated with two real computers yet**, nor beside NFS. With a faster disk, the server's part matters
+  less.
+- **The client needs more processor time** for it on such a network, 2.6 instead of 1.8 s/GB. Without a limit on the
+  network it does not. The reason is not known.
+- **Copying less did not help.** With encryption, every way to do that for writes took as much processor time or more.
 
 ## How it was measured
 

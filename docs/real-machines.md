@@ -109,8 +109,15 @@ With nothing in memory, no file server can beat the lower one of network and dis
 3. If NFS is to stay, install it anew as a normal service, in the way that the machine is managed. What was set up for a
    measurement is not a permanent service: certificates that end in days, and an export for one address.
 
+Two servers were measured as well, on 24 December, each once as the server and once as the client. See
+[Between two servers](nfs-comparison.md#between-two-servers).
+
 ## For the next time
 
+- Measure with more than one version of the kernel on the client. An error of the client showed only with Linux 7.3.
+- `ON_SERVER` does not need a login from one server to the other. It sends three kinds of commands: a relay that lets
+  only those pass is enough.
+- To see what apsiod costs the server, 1 Gb/s is too little. It is lost in what else runs there.
 - Close other programs on the client, and look at its load before and between the runs. Only that of the server is
   checked now, which made the client's processor time useless in the first run.
 - A desktop looks at each new mount, and keeps it busy for a moment. In the first try, the kernel's 9P client failed,
