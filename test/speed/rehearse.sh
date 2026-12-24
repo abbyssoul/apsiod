@@ -97,6 +97,8 @@ check "baselines" env PATH="/run/bin:$PATH" SFTP=me@server:/run SFTP_SIZE=8 bash
 export CERTIFICATES=/run/certificates/client
 check "measure, cold" env ROUNDS=2 bash "$real" measure
 check "measure, warm" env ROUNDS=1 MEMORY=warm SYSTEMS="nfs-mtls fuse-sync" bash "$real" measure
+check "measure repeated work" env ROUNDS=1 MEMORY=warm SYSTEMS="nfs-mtls fuse-no-news fuse-sync" \
+	OPTIONS="--files 30 --pause 1 --only again_list,again_read,again_git,again_missing,again_make" bash "$real" measure
 check "no test has failed" not grep -E "FAILED|left out" $RESULTS
 check "the client has no mounts left" not grep -E " nfs4 | fuse| 9p .*trans=fd" /proc/self/mounts
 check "the client has no helper left" not pgrep -f "handshakes.py.*client.crt"

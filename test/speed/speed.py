@@ -94,8 +94,9 @@ def in_parallel(count, work):
 class Tests:
     """What to measure. Each returns how much it did, and the unit of that."""
 
-    def __init__(self, directory, size, files, requests):
+    def __init__(self, directory, size, files, requests, pause):
         self.directory = directory
+        self.pause = pause
         self.size = size
         self.files = files
         self.requests = requests
@@ -205,11 +206,75 @@ class Tests:
             os.unlink(name)
         return self.files, "us"
 
+    # The same work again after a pause. Each has files of its own, as one would refresh what the next needs.
+
+    def quietly(self, *command):
+        """As a user without settings: this process may still have the home directory of root."""
+        environment = dict(os.environ, HOME=self.directory, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        subprocess.run(command, check=True, cwd=self.path("again"), env=environment, stdout=subprocess.DEVNULL)
+
+    def make_again(self):
+        """Files for the tests that repeat something."""
+        os.mkdir(self.path("again"))
+        for tree in ("listed", "read", "git", "make"):
+            for index in range(10):
+                os.makedirs(self.path("again", tree, f"d{index}"))
+            for index in range(self.files):
+                with open(self.path("again", tree, f"d{index % 10}", f"f{index}"), "wb", buffering=0) as file:
+                    file.write(b"text of a file\n" * 256)
+        with open(self.path("again", "make", "Makefile"), "w", encoding="ascii") as file:
+            sources = [f"d{index % 10}/f{index}" for index in range(self.files)]
+            objects = " ".join(f"{name}.o" for name in sources)
+            print(f"all: {objects}\n{objects}: %.o: %\n\tcp $< $@", file=file)
+        self.quietly("make", "-rs", "-C", "make")
+        time.sleep(1.1)  # git reads files again that are as new as its index
+        self.quietly("git", "-C", "git", "init", "-q")
+        self.quietly("git", "-C", "git", "add", ".")
+
+    def before_again(self):
+        """Have the client learn everything, and then wait."""
+        for test in (self.again_list, self.again_read, self.again_git, self.again_missing, self.again_make):
+            test()
+        time.sleep(self.pause)
+
+    def again_list(self):
+        found = 0
+        for directory, _, names in os.walk(self.path("again", "listed")):
+            for name in names:
+                os.stat(os.path.join(directory, name))
+                found += 1
+        if found != self.files:
+            raise OSError(f"{found} files")
+        return self.files, "us"
+
+    def again_read(self):
+        for index in range(self.files):
+            with open(self.path("again", "read", f"d{index % 10}", f"f{index}"), "rb", buffering=0) as file:
+                if len(file.read(8192)) != 15 * 256:
+                    raise OSError("short read")
+        return self.files, "us"
+
+    def again_git(self):
+        self.quietly("git", "-C", "git", "--no-optional-locks", "status")
+        return self.files, "us"
+
+    def again_missing(self):
+        """What a compiler does: look for headers in directories that do not have them."""
+        for index in range(self.files):
+            if os.path.exists(self.path("again", f"missing{index}")):
+                raise OSError("a file that should not exist")
+        return self.files, "us"
+
+    def again_make(self):
+        self.quietly("make", "-rs", "-C", "make")
+        return self.files, "us"
+
 
 # In this order, as later ones need the files of earlier ones. True: with nothing in the client's memory
 SEQUENCE = [("write", True), ("read", True), ("write_4", True), ("read_4", True), ("random_1", True),
             ("random_16", True), ("stat_again", False), ("create", True), ("open_read", True), ("list_all", True),
-            ("remove", True), ("unpack", True), ("search", True)]
+            ("remove", True), ("unpack", True), ("search", True), ("again_list", False), ("again_read", False),
+            ("again_git", False), ("again_missing", False), ("again_make", False)]
 
 
 def pack(archive, count):
@@ -240,16 +305,19 @@ def main():
     parser.add_argument("--size", type=int, default=256, help="MiB in large files")
     parser.add_argument("--files", type=int, default=1000, help="number of small files")
     parser.add_argument("--requests", type=int, default=2000, help="number of small requests")
-    parser.add_argument("--only", default="", help="tests, separated by commas")
+    parser.add_argument("--pause", type=float, default=35,
+                        help="seconds before work is repeated. NFS remembers files for 3 to 60, directories from 30")
+    parser.add_argument("--only", default="",
+                        help="tests, separated by commas. Those that begin with again run only if named")
     parser.add_argument("--label", default="", help="text before each result")
     options = parser.parse_args()
     directory = os.path.join(options.directory, "speed-test")
-    tests = Tests(directory, options.size, options.files, options.requests)
+    tests = Tests(directory, options.size, options.files, options.requests, options.pause)
     archive = tempfile.NamedTemporaryFile(suffix=".tar")
     pack(archive.name, options.files)
     os.chmod(archive.name, 0o644)
     tests.archive = archive.name
-    chosen = options.only.split(",") if options.only else [name for name, _ in SEQUENCE]
+    chosen = options.only.split(",") if options.only else [name for name, _ in SEQUENCE if not name.startswith("again")]
 
     def run(command):
         if subprocess.run(command, shell=True, check=False, timeout=60).returncode:
@@ -273,6 +341,7 @@ def main():
 
     server = Shell(options.server or "sh")
     run(options.mount)
+    repeats = any(name.startswith("again") for name in chosen)
     try:
         as_user(lambda: os.mkdir(directory))
         for name, fresh in SEQUENCE:
@@ -281,7 +350,13 @@ def main():
             if fresh:
                 unmount()
                 run(options.mount)
-            if options.cold:
+            if repeats and name.startswith("again"):
+                repeats = False
+                as_user(tests.make_again)
+                unmount()  # So that the client remembers what it has read, and not what it has written
+                run(options.mount)
+                as_user(tests.before_again)
+            elif options.cold:
                 server.empty_memory()
 
             def measure(test=getattr(tests, name), name=name):

@@ -43,6 +43,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# To tell clients what other programs change. Without it, everything else works
+SystemCallFilter=fanotify_init fanotify_mark
 SystemCallErrorNumber=EPERM
 
 [Install]

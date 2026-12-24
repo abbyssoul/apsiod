@@ -122,6 +122,7 @@ how_to_mount() {
 	fuse) echo "$fuse" ;;  # The experiment in experiments/fuse, and without some of its ideas
 	fuse-1) echo "$fuse --no-known-names --no-open-ahead --no-server-checks" ;;
 	fuse-unordered) echo "$fuse --no-ordered" ;;
+	fuse-no-news) echo "$fuse --no-news" ;;
 	fuse-spin) echo "$fuse --spin=1000" ;;
 	fuse-plain)
 		echo "$fuse --no-batch --no-prefetch --window=0 --no-write-behind --no-known-names --no-open-ahead --no-server-checks"

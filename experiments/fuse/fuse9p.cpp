@@ -68,6 +68,8 @@ constexpr uint32_t WriteSize = 1020 * 1024;     ///< A whole number of pages tha
 constexpr unsigned MaxWritesBehind = 8;         ///< Of one file: how many a program does not wait for
 constexpr uint32_t NoFid = ~0U;
 constexpr uint64_t AllAttributes = 0x7ff;
+constexpr uint64_t WatchAttribute = uint64_t{1} << 63;  ///< Asks the server to tell when the file changes
+constexpr uint32_t NewsSize = 4 * 1024;         ///< Half of what libapsio sends at most
 
 struct Options {
 	bool     batch{true};      ///< Send requests that depend on each other together
@@ -76,7 +78,11 @@ struct Options {
 	bool     writeBehind{true};
 	bool     syncOnClose{false};  ///< As NFS does
 	bool     ordered{true};    ///< Ask for libapsio's docs/ordered-requests.md, and rely on it if the server agrees
-	double   timeout{3};       ///< Seconds to remember names and attributes
+	double   timeout{3};       ///< Seconds to remember names and attributes that the server does not watch
+	bool     news{true};       ///< Ask for libapsio's docs/change-news.md, and remember for longer if the server agrees
+	double   remember{60};     ///< Seconds to remember what the server watches
+	double   silence{10};      ///< Seconds without a sign of the server after which nothing of that is used
+	double   kernelTime{1};    ///< Seconds the kernel may use what the server watches, without asking this program
 	bool     knowNames{true};  ///< Say that a name does not exist if the whole directory is known
 	bool     openAhead{true};  ///< Open and read files while looking them up, where that was useful before
 	bool     serverChecks{true};  ///< Leave permissions to the server, instead of asking for attributes to check them
@@ -223,14 +229,15 @@ public:
 	}
 
 	/// Send requests, and call 'done' with all responses. It is called from the thread that receives.
-	void send(std::vector<Request> requests, Done done) {
+	void send(std::vector<Request> requests, Done done, bool isNews = false) {
 		auto batch = std::make_shared<Batch>();
 		batch->requests = std::move(requests);
 		batch->responses.resize(batch->requests.size());
 		batch->done = std::move(done);
 		batch->sent = Clock::now();
+		batch->isNews = isNews;
 		std::lock_guard lock{state};
-		++_batches;
+		if (!isNews) ++_batches;
 		if (options.batch) {
 			if (batch->requests.size() == 1) {
 				write(prepare(batch, 0));  // No copy of what may be a large write
@@ -329,6 +336,7 @@ private:
 		size_t               received{0};
 		Done                 done;
 		Clock::time_point    sent;
+		bool                 isNews{false};  ///< It can take for ever, so nobody watches for the answer
 	};
 	static constexpr int    Tags = 60000;
 	static constexpr size_t FewBatches = 2;  ///< What one program waits for, and a file that it has closed before
@@ -353,9 +361,11 @@ private:
 			}
 		}
 		if (batch->received < batch->requests.size()) return;
-		--_batches;
-		auto const time = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - batch->sent).count();
-		_usualTime = (_usualTime * 7 + std::min<int64_t>(time, 100'000)) / 8;
+		if (!batch->isNews) {
+			--_batches;
+			auto const time = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - batch->sent).count();
+			_usualTime = (_usualTime * 7 + std::min<int64_t>(time, 100'000)) / 8;
+		}
 		batch->done(batch->responses);
 	}
 
@@ -462,6 +472,10 @@ Request walk(uint32_t fid, uint32_t newFid, std::string_view name) {
 	return std::move(Request{Walk}.add(fid).add(newFid).add(uint16_t{1}).add(name));
 }
 Request getAttr(uint32_t fid) { return std::move(Request{GetAttr}.add(fid).add(AllAttributes)); }
+/// For the fid of a node, which keeps the file watched. If the server tells no news, this is a normal getAttr.
+Request getAttrAndWatch(uint32_t fid) {
+	return std::move(Request{GetAttr}.add(fid).add(AllAttributes | (options.news ? WatchAttribute : 0)));
+}
 Request read(uint32_t fid, uint64_t offset, uint32_t size) {
 	return std::move(Request{Read}.add(fid).add(offset).add(size));
 }
@@ -486,17 +500,33 @@ struct Ahead {
 	Clock::time_point      until;
 };
 
+/// What a name in a directory was when the server was asked last
+struct Child {
+	uint64_t          inode{0};  ///< 0 if there was none
+	Clock::time_point until{};   ///< Afterwards this is only good to find the node
+};
+
+struct Attributes : stat {
+	bool isWatched{false};  ///< Whether the server tells changes, for the fid that was asked with
+};
+
+struct Entry;
+
 struct Node {
 	uint32_t    fid{NoFid};
 	uint64_t    lookups{0};
 	struct stat attributes{};
+	bool        isWatched{false};      ///< The server tells when this changes
+	Clock::time_point until{};         ///< How long the attributes can be used, if it is watched
+	std::unordered_map<std::string, Child> children;  ///< Of a directory that is watched
+	std::shared_ptr<std::deque<Entry>> listing;       ///< Of a directory: valid as long as 'names'
 	unsigned    writing{0};   ///< Requests to write without a response yet
 	std::deque<std::pair<fuse_req_t, size_t>> held;  ///< Those of them that a program still waits for, and their sizes
 	unsigned    changes{0};   ///< Counts what makes data that was read before useless
 	int         error{0};     ///< Of a write that was already reported as done
 	uint64_t    parent{0};    ///< Inode number of the directory it was looked up in
 	int         habit{0};     ///< Of a directory: how often files were opened after they were looked up
-	std::optional<std::set<std::string, std::less<>>> names;  ///< Of a directory: all of them
+	std::optional<std::set<std::string, std::less<>>> names;  ///< Of a directory: all that can exist
 	Clock::time_point namesUntil;
 	std::shared_ptr<Ahead> ahead;
 	std::vector<std::function<void()>> written;  ///< What waits for writing to be done
@@ -517,11 +547,13 @@ struct Entry {
 	uint8_t     type{0};
 	uint64_t    inode{0};
 	int         error{0};
-	struct stat attributes{};
+	Attributes  attributes{};
+	uint64_t    since{0};  ///< When the attributes were asked for, see changed()
 };
 
 struct OpenDirectory {
 	Node*              node;
+	uint64_t           since{0};       ///< When the listing was asked for, see changed()
 	uint32_t           fid{NoFid};
 	std::deque<Entry>  entries;
 	size_t             pending{0};     ///< Batches that have not been answered
@@ -537,12 +569,196 @@ std::unordered_map<uint64_t, Node*> nodes;  ///< By inode number
 
 Node* nodeOf(fuse_ino_t inode) { return inode == FUSE_ROOT_ID ? &root : reinterpret_cast<Node*>(inode); }
 
-bool readAttributes(Response& response, struct stat& to) {
+// ---- Memory ---------------------------------------------------------------------------------------------------------
+//
+// The server tells what others change, so this program can answer the kernel for a while without asking. The kernel is
+// allowed to do that only for a moment: so nothing has to be taken back from it, which could wait for an operation that
+// waits for this program.
+
+/// Changes are counted, of others and own ones, so that an answer is not remembered if it can be older than a change.
+uint64_t changeCount{0};
+uint64_t allChanged{0};  ///< Count when any file may have changed
+std::unordered_map<uint64_t, uint64_t> changedAt;  ///< Count of the last change of each inode number, since 'allChanged'
+
+Clock::time_point rememberedUntil{};  ///< Nothing is remembered for longer
+Clock::time_point heardAt{};          ///< All that the server knew then has arrived here
+bool     isListening{false};          ///< A request for news waits at the server
+uint64_t listenCount{0};
+bool     isProbing{false};
+
+Clock::duration seconds(double value) {
+	return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(value));
+}
+
+/// Whether nothing was missed: a broken network looks like one where nothing changes.
+bool isInTouch() { return isListening && Clock::now() < heardAt + seconds(options.silence); }
+
+/// Ask for a sign of the server. The answer to a request for news that was waiting before would come first.
+void probe() {
+	if (isProbing || !isListening) return;
+	isProbing = true;
+	server->send(together(getAttr(root.fid)), [sent = Clock::now(), count = listenCount](Responses& responses) {
+		isProbing = false;
+		if (!responses[0].error() && isListening && count == listenCount) heardAt = std::max(heardAt, sent);
+	});
+}
+
+bool wasChanged(uint64_t inode, uint64_t since) {
+	if (allChanged > since) return true;
+	auto const found = changedAt.find(inode);
+	return found != changedAt.end() && found->second > since;
+}
+
+/// How long to remember an answer to what was asked at 'since'.
+Clock::time_point timeLimit(Node const& node, uint64_t since) {
+	if (!options.news || !node.isWatched || wasChanged(node.attributes.st_ino, since)) return {};
+	auto const until = Clock::now() + seconds(options.remember);
+	rememberedUntil = std::max(rememberedUntil, until);
+	if (!isInTouch()) probe();
+	return until;
+}
+
+/// Whether the attributes can be used without asking.
+bool isKnown(Node const& node) {
+	return options.news && node.isWatched && node.writing == 0 && Clock::now() < node.until && isInTouch();
+}
+
+void forgetNames(Node& directory) {
+	directory.names.reset();
+	directory.listing.reset();
+	for (auto& child : directory.children) child.second.until = {};
+}
+
+/// The attributes of a file have changed, or are about to.
+void changed(Node& node) {
+	if (!options.news) return;
+	node.until = {};
+	if (changedAt.size() > 10'000) {
+		changedAt.clear();
+		allChanged = ++changeCount;
+	}
+	changedAt[node.attributes.st_ino] = ++changeCount;
+}
+
+void forgetAll() {
+	allChanged = ++changeCount;
+	changedAt.clear();
+	for (auto const& [inode, node] : nodes) {
+		if (!node) continue;
+		node->until = {};
+		++node->changes;
+		forgetNames(*node);
+	}
+}
+
+/// What a name was the last time, or null
+Node* lastChild(Node const& directory, std::string const& name) {
+	auto const child = directory.children.find(name);
+	if (child == directory.children.end()) return nullptr;
+	auto const node = nodes.find(child->second.inode);
+	return node == nodes.end() ? nullptr : node->second;
+}
+
+/// What a name is, if it can be used without asking
+std::optional<Child> knownChild(Node const& directory, std::string const& name) {
+	if (!options.news || !directory.isWatched || !isInTouch()) return {};
+	auto const child = directory.children.find(name);
+	if (child == directory.children.end() || Clock::now() >= child->second.until) return {};
+	return child->second;
+}
+
+void learnChild(Node& directory, std::string const& name, uint64_t inode, uint64_t since) {
+	if (!options.news || !directory.isWatched) return;
+	if (directory.children.size() > 100'000) directory.children.clear();
+	directory.children[name] = {inode, timeLimit(directory, since)};
+}
+
+/// Seconds that the kernel may use attributes that have just been read, or are known
+double timeOf(Node const& node) {
+	if (!options.news || !node.isWatched) return options.timeout;
+	return Clock::now() < node.until ? options.kernelTime : 0;
+}
+double timeOf(Node const& directory, std::string const& name) {
+	if (!options.news || !directory.isWatched) return options.timeout;
+	auto const child = directory.children.find(name);
+	return child != directory.children.end() && Clock::now() < child->second.until ? options.kernelTime : 0;
+}
+
+/// One change that the server tells
+void takeNews(uint8_t kind, uint64_t inode, std::string const& name) {
+	constexpr uint8_t Attributes = 0, Content = 1, Name = 2;
+	if (kind > Name) {
+		forgetAll();
+		return;
+	}
+	auto const found = nodes.find(inode);
+	if (found == nodes.end() || !found->second) {  // An answer about it may be on its way
+		Node unknown;
+		unknown.attributes.st_ino = inode;
+		changed(unknown);
+		return;
+	}
+	auto& node = *found->second;
+	changed(node);
+	if (kind == Content) ++node.changes;
+	if (kind == Attributes || (kind == Name && name.empty())) {
+		forgetNames(node);  // Permissions of a directory decide whether its names can be used
+	} else if (kind == Name) {
+		node.listing.reset();
+		if (node.names) node.names->emplace(name);  // It can exist
+		if (auto const child = node.children.find(name); child != node.children.end()) child->second.until = {};
+		if (auto* const file = lastChild(node, name)) changed(*file);  // Its number of links
+	}
+}
+
+uint32_t newsFid{NoFid};
+
+/// Have the server answer when something has changed, again and again.
+void listen() {
+	isListening = true;
+	++listenCount;
+	server->send(together(read(newsFid, 0, NewsSize)), [sent = Clock::now()](Responses& responses) {
+		auto& news = responses[0];
+		isListening = false;
+		if (news.error()) {  // Such as the end of the connection. Without news, only what was just read can be used
+			forgetAll();
+			return;
+		}
+		auto const size = news.get<uint32_t>();
+		for (size_t left = size; left > 0 && !news.isShort();) {
+			auto const kind = news.get<uint8_t>();
+			news.get<uint8_t>();
+			news.get<uint32_t>();
+			auto const inode = news.get<uint64_t>();
+			std::string const name{news.bytes(news.get<uint16_t>())};
+			left -= std::min(left, 16 + name.size());
+			takeNews(kind, inode, name);
+		}
+		if (news.isShort()) forgetAll();
+		// If there was room for more, this was all that the server knew
+		if (size + 16 + 255 <= NewsSize) heardAt = std::max(heardAt, sent);
+		listen();
+	}, true);
+}
+
+/// As long as something is remembered, make sure that the server is still there.
+[[noreturn]] void keepInTouch() {
+	while (true) {
+		std::this_thread::sleep_for(seconds(options.silence / 2));
+		std::lock_guard lock{state};
+		if (Clock::now() < rememberedUntil) probe();
+	}
+}
+
+// ---- Answers about files --------------------------------------------------------------------------------------------
+
+bool readAttributes(Response& response, Attributes& to) {
 	if (response.error()) return false;
-	response.get<uint64_t>();  // valid
+	auto const valid = response.get<uint64_t>();
 	response.get<uint8_t>();   // qid
 	response.get<uint32_t>();
 	to = {};
+	to.isWatched = (valid & WatchAttribute) != 0;
 	to.st_ino = response.get<uint64_t>();
 	to.st_mode = response.get<uint32_t>();
 	to.st_uid = response.get<uint32_t>();
@@ -559,6 +775,16 @@ bool readAttributes(Response& response, struct stat& to) {
 	return !response.isShort();
 }
 
+/// Take the attributes of a known node, that were asked for at 'since'.
+bool readAttributes(Response& response, Node& node, uint64_t since) {
+	Attributes attributes;
+	if (!readAttributes(response, attributes)) return false;
+	node.attributes = attributes;
+	if (attributes.isWatched) node.isWatched = true;
+	node.until = timeLimit(node, since);
+	return true;
+}
+
 /// Do something once nothing is being written to the file, so that the server knows its size and content.
 void onceWritten(Node& node, std::function<void()> what) {
 	if (node.writing == 0) {
@@ -569,7 +795,7 @@ void onceWritten(Node& node, std::function<void()> what) {
 }
 
 /// The file that a new fid is for. If it is known already, the fid is not needed.
-Node* remember(uint32_t fid, struct stat const& attributes) {
+Node* remember(uint32_t fid, Attributes const& attributes, uint64_t since) {
 	auto& node = nodes[attributes.st_ino];
 	if (attributes.st_ino == root.attributes.st_ino) {
 		server->clunk(fid);
@@ -580,40 +806,36 @@ Node* remember(uint32_t fid, struct stat const& attributes) {
 	} else {
 		node = new Node;
 		node->fid = fid;
+		node->isWatched = attributes.isWatched;
 	}
 	node->attributes = attributes;
+	node->until = timeLimit(*node, since);
 	++node->lookups;
 	return node;
 }
 
-fuse_entry_param entryOf(Node& node) {
+fuse_entry_param entryOf(Node const& node, Node const& directory, std::string const& name) {
 	fuse_entry_param entry{};
 	entry.ino = reinterpret_cast<fuse_ino_t>(&node);
 	entry.attr = node.attributes;
-	entry.attr_timeout = options.timeout;
-	entry.entry_timeout = options.timeout;
+	entry.attr_timeout = timeOf(node);
+	entry.entry_timeout = timeOf(directory, name);
 	return entry;
 }
 
-void confirmEntry(fuse_req_t request, Node* node) {
+void confirmEntry(fuse_req_t request, Node* node, Node* directory, std::string const& name) {
 	if (node->writing == 0) {
-		auto const entry = entryOf(*node);
+		auto const entry = entryOf(*node, *directory, name);
 		fuse_reply_entry(request, &entry);
 		return;
 	}
 	onceWritten(*node, [=] {
-		server->send(together(getAttr(node->fid)), [=](Responses& responses) {
-			readAttributes(responses[0], node->attributes);
-			auto const entry = entryOf(*node);
+		server->send(together(getAttrAndWatch(node->fid)), [=, since = changeCount](Responses& responses) {
+			readAttributes(responses[0], *node, since);
+			auto const entry = entryOf(*node, *directory, name);
 			fuse_reply_entry(request, &entry);
 		});
 	});
-}
-
-Node* replyEntry(fuse_req_t request, uint32_t fid, struct stat const& attributes, bool confirm = true) {
-	auto* node = remember(fid, attributes);
-	if (confirm) confirmEntry(request, node);
-	return node;
 }
 
 void dropAhead(Node& node) {
@@ -622,8 +844,9 @@ void dropAhead(Node& node) {
 
 void arrive(Block& block, Response&& response);
 
-/// A name was added to or removed from a directory by this client.
+/// A name was added to or removed from a directory by this client, or is about to be.
 void changeNames(Node& directory, std::string_view name, bool exists) {
+	directory.listing.reset();
 	if (!directory.names) return;
 	if (exists) {
 		directory.names->emplace(name);
@@ -631,24 +854,59 @@ void changeNames(Node& directory, std::string_view name, bool exists) {
 		directory.names->erase(found);
 	}
 }
-void learnNames(Node& directory, std::set<std::string, std::less<>> names) {
+/// To be called before the request for it is sent: the answers to later ones are new enough.
+void aboutToChange(Node& directory, std::string const& name) {
+	if (!options.news) return;
+	changed(directory);
+	directory.listing.reset();
+	if (auto* const file = lastChild(directory, name)) changed(*file);
+	if (auto const child = directory.children.find(name); child != directory.children.end()) child->second.until = {};
+}
+void learnNames(Node& directory, std::set<std::string, std::less<>> names, uint64_t since) {
+	auto until = Clock::now() + seconds(options.timeout);
+	if (options.news && directory.isWatched) {
+		until = timeLimit(directory, since);
+		if (until == Clock::time_point{}) return;
+	}
 	directory.names = std::move(names);
-	directory.namesUntil = Clock::now() + std::chrono::milliseconds{static_cast<int>(options.timeout * 1000)};
+	directory.namesUntil = until;
+}
+bool hasKnownNames(Node const& directory) {
+	return options.knowNames && directory.names && Clock::now() < directory.namesUntil
+			&& (!options.news || !directory.isWatched || isInTouch());
+}
+
+void replyMissing(fuse_req_t request, double time) {
+	if (!options.news || time == 0) {
+		fuse_reply_err(request, ENOENT);
+		return;
+	}
+	fuse_entry_param missing{};
+	missing.entry_timeout = time;
+	fuse_reply_entry(request, &missing);
 }
 
 void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
 	std::lock_guard lock{state};
 	auto& directory = *nodeOf(parent);
-	if (options.knowNames && directory.names) {
-		if (Clock::now() > directory.namesUntil) {
-			directory.names.reset();
-		} else if (directory.names->find(name) == directory.names->end()) {
-			fuse_reply_err(request, ENOENT);
+	if (hasKnownNames(directory) && directory.names->find(name) == directory.names->end()) {
+		replyMissing(request, options.kernelTime);
+		return;
+	}
+	if (auto const child = knownChild(directory, name)) {
+		if (child->inode == 0) {
+			replyMissing(request, options.kernelTime);
+			return;
+		}
+		if (auto* const node = lastChild(directory, name); node && isKnown(*node)) {
+			++node->lookups;
+			auto const entry = entryOf(*node, directory, name);
+			fuse_reply_entry(request, &entry);
 			return;
 		}
 	}
 	auto const fid = server->newFid();
-	auto requests = together(walk(directory.fid, fid, name), getAttr(fid));
+	auto requests = together(walk(directory.fid, fid, name), getAttrAndWatch(fid));
 	uint32_t opened = NoFid;
 	constexpr uint32_t Size = 64 * 1024;
 	if (options.openAhead && directory.habit > 1) {
@@ -658,8 +916,8 @@ void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
 		requests.push_back(std::move(Request{LOpen}.add(opened).add(uint32_t{O_RDONLY})));
 		requests.push_back(read(opened, 0, Size));
 	}
-	auto const parentInode = directory.attributes.st_ino;
-	server->send(std::move(requests), [=](Responses& responses) {
+	server->send(std::move(requests), [=, name = std::string{name}, directory = &directory, since = changeCount]
+			(Responses& responses) {
 		std::shared_ptr<Ahead> ahead;
 		if (opened != NoFid) {
 			if (responses[2].error()) {
@@ -675,7 +933,7 @@ void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
 				arrive(*ahead->block, std::move(responses[4]));
 			}
 		}
-		struct stat attributes;
+		Attributes attributes;
 		int error = responses[0].error();
 		if (error) {
 			server->forget(fid);
@@ -685,7 +943,12 @@ void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
 		}
 		if (error) {
 			if (ahead) server->clunk(ahead->fid);
-			fuse_reply_err(request, error);
+			if (error == ENOENT) {
+				learnChild(*directory, name, 0, since);
+				replyMissing(request, options.news && directory->isWatched ? timeOf(*directory, name) : 0);
+			} else {
+				fuse_reply_err(request, error);
+			}
 			return;
 		}
 		if (ahead) {
@@ -695,14 +958,15 @@ void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
 				ahead.reset();
 			}
 		}
-		auto* node = replyEntry(request, fid, attributes, false);
-		node->parent = parentInode;
+		auto* node = remember(fid, attributes, since);
+		learnChild(*directory, name, attributes.st_ino, since);
+		node->parent = directory->attributes.st_ino;
 		if (ahead) {
 			dropAhead(*node);
 			ahead->block->changes = node->changes;
 			node->ahead = ahead;
 		}
-		confirmEntry(request, node);
+		confirmEntry(request, node, directory, name);
 	});
 }
 
@@ -729,13 +993,17 @@ void forgetMulti(fuse_req_t request, size_t count, fuse_forget_data* forgets) {
 void getattr(fuse_req_t request, fuse_ino_t inode, fuse_file_info*) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
+	if (isKnown(*node)) {
+		fuse_reply_attr(request, &node->attributes, timeOf(*node));
+		return;
+	}
 	onceWritten(*node, [=] {
-		server->send(together(getAttr(node->fid)), [=](Responses& responses) {
-			if (!readAttributes(responses[0], node->attributes)) {
+		server->send(together(getAttrAndWatch(node->fid)), [=, since = changeCount](Responses& responses) {
+			if (!readAttributes(responses[0], *node, since)) {
 				fuse_reply_err(request, responses[0].error() ? responses[0].error() : EIO);
 				return;
 			}
-			fuse_reply_attr(request, &node->attributes, options.timeout);
+			fuse_reply_attr(request, &node->attributes, timeOf(*node));
 		});
 	});
 }
@@ -756,19 +1024,20 @@ void setattr(fuse_req_t request, fuse_ino_t inode, struct stat* wanted, int what
 	auto const asked = *wanted;
 	auto const change = [=] {
 		++node->changes;
+		changed(*node);
 		auto setAttr = Request{SetAttr};
 		setAttr.add(node->fid).add(valid).add(uint32_t{asked.st_mode & 07777}).add(uint32_t{asked.st_uid})
 			.add(uint32_t{asked.st_gid}).add(static_cast<uint64_t>(asked.st_size));
 		for (auto const& time : {asked.st_atim, asked.st_mtim}) {
 			setAttr.add(static_cast<uint64_t>(time.tv_sec)).add(static_cast<uint64_t>(time.tv_nsec));
 		}
-		server->send(together(setAttr, getAttr(node->fid)), [=](Responses& responses) {
+		server->send(together(setAttr, getAttrAndWatch(node->fid)), [=, since = changeCount](Responses& responses) {
 			if (int const error = responses[0].error()) {
 				fuse_reply_err(request, error);
-			} else if (!readAttributes(responses[1], node->attributes)) {
+			} else if (!readAttributes(responses[1], *node, since)) {
 				fuse_reply_err(request, EIO);
 			} else {
-				fuse_reply_attr(request, &node->attributes, options.timeout);
+				fuse_reply_attr(request, &node->attributes, timeOf(*node));
 			}
 		});
 	};
@@ -916,6 +1185,7 @@ void open(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
 		dropAhead(*node);
 	}
 	onceWritten(*node, [=] {
+		if (opened.flags & O_TRUNC) changed(*node);
 		auto* file = new OpenFile{node, server->newFid(), false, 0, true, {}};
 		auto requests = together(walk(node->fid, file->fid),
 				std::move(Request{LOpen}.add(file->fid).add(uint32_t(opened.flags & (O_ACCMODE | O_DIRECT)))),
@@ -927,7 +1197,7 @@ void open(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
 			requests.push_back(read(file->fid, 0, BlockSize));
 			first = newBlock(*file, 0, BlockSize);
 		}
-		server->send(std::move(requests), [=](Responses& responses) {
+		server->send(std::move(requests), [=, since = changeCount](Responses& responses) {
 			int error = responses[0].error();
 			if (error) {
 				server->forget(file->fid);
@@ -936,11 +1206,13 @@ void open(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
 			}
 			if (error) {
 				delete file;
-				fuse_reply_err(request, error);
+				changed(*node);
+				// Removed or replaced. The kernel tries again with this error, and asks what the name is now
+				fuse_reply_err(request, error == ENOENT ? ESTALE : error);
 				return;
 			}
 			auto const before = node->attributes;
-			readAttributes(responses[2], node->attributes);
+			readAttributes(responses[2], *node, since);
 			auto reply = opened;
 			reply.fh = reinterpret_cast<uint64_t>(file);
 			// Close to open: what the kernel remembers is good if the file is still the same
@@ -964,13 +1236,16 @@ void create(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode
 	auto const parentFid = nodeOf(parent)->fid;
 	auto const fid = server->newFid();
 	auto const nodeFid = server->newFid();
-	changeNames(*nodeOf(parent), name, true);  // Even if it fails: then somebody else may have created it
+	auto* const directory = nodeOf(parent);
+	aboutToChange(*directory, name);
+	changeNames(*directory, name, true);  // Even if it fails: then somebody else may have created it
 	server->send(together(walk(parentFid, fid),
 			std::move(Request{LCreate}.add(fid).add(name).add(uint32_t(opened.flags & (O_ACCMODE | O_EXCL | O_TRUNC)))
 					.add(uint32_t{mode & 07777}).add(uint32_t{getgid()})),
-			walk(parentFid, nodeFid, name), getAttr(nodeFid)), [=](Responses& responses) {
+			walk(parentFid, nodeFid, name), getAttrAndWatch(nodeFid)),
+			[=, name = std::string{name}, since = changeCount](Responses& responses) {
 		int error = responses[0].error();
-		struct stat attributes;
+		Attributes attributes;
 		if (error) {
 			server->forget(fid);
 		} else if ((error = responses[1].error()) != 0) {
@@ -981,11 +1256,13 @@ void create(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode
 		}
 		if (error) {
 			responses[2].error() ? server->forget(nodeFid) : server->clunk(nodeFid);
-			fuse_reply_err(request, error);
+			// If somebody else was faster, the kernel tries again with this error, and opens the file
+			fuse_reply_err(request, error == EEXIST && !(opened.flags & O_EXCL) ? ESTALE : error);
 			return;
 		}
-		auto* node = remember(nodeFid, attributes);
-		auto const entry = entryOf(*node);
+		auto* node = remember(nodeFid, attributes, since);
+		learnChild(*directory, name, attributes.st_ino, since);
+		auto const entry = entryOf(*node, *directory, name);
 		auto reply = opened;
 		reply.fh = reinterpret_cast<uint64_t>(new OpenFile{node, fid, false, 0, true, {}});
 		fuse_reply_create(request, &entry, &reply);
@@ -1000,6 +1277,7 @@ void writeFile(fuse_req_t request, fuse_ino_t inode, char const* data, size_t si
 	file.hasWritten = true;
 	++node->changes;
 	++node->writing;
+	changed(*node);
 	bool const goesOn = options.writeBehind;
 	if (goesOn && node->writing <= MaxWritesBehind) {
 		fuse_reply_write(request, size);
@@ -1018,6 +1296,7 @@ void writeFile(fuse_req_t request, fuse_ino_t inode, char const* data, size_t si
 			fuse_reply_write(request, count);
 		}
 		--node->writing;
+		changed(*node);  // Attributes that were asked for meanwhile can be those of before
 		if (!node->held.empty()) {
 			// As soon as any write is done, not this one: by then all are done, and the network has nothing to do
 			auto const [next, length] = node->held.front();
@@ -1086,13 +1365,15 @@ void replyDone(fuse_req_t request, std::vector<Request> requests, std::function<
 
 void mkdir(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode) {
 	std::lock_guard lock{state};
-	auto const parentFid = nodeOf(parent)->fid;
+	auto* const directory = nodeOf(parent);
 	auto const fid = server->newFid();
-	changeNames(*nodeOf(parent), name, true);
+	aboutToChange(*directory, name);
+	changeNames(*directory, name, true);
 	server->send(together(
-			std::move(Request{MkDir}.add(parentFid).add(name).add(uint32_t{mode & 07777}).add(uint32_t{getgid()})),
-			walk(parentFid, fid, name), getAttr(fid)), [=](Responses& responses) {
-		struct stat attributes;
+			std::move(Request{MkDir}.add(directory->fid).add(name).add(uint32_t{mode & 07777}).add(uint32_t{getgid()})),
+			walk(directory->fid, fid, name), getAttrAndWatch(fid)),
+			[=, name = std::string{name}, since = changeCount](Responses& responses) {
+		Attributes attributes;
 		int const error = responses[0].error();
 		if (responses[1].error()) {
 			server->forget(fid);
@@ -1101,12 +1382,17 @@ void mkdir(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode)
 			server->clunk(fid);
 			fuse_reply_err(request, error ? error : EIO);
 		} else {
-			learnNames(*replyEntry(request, fid, attributes), {});
+			auto* const node = remember(fid, attributes, since);
+			learnChild(*directory, name, attributes.st_ino, since);
+			learnNames(*node, {}, since);
+			confirmEntry(request, node, directory, name);
 		}
 	});
 }
 void removeName(fuse_req_t request, fuse_ino_t parent, char const* name, uint32_t flags) {
+	std::lock_guard lock{state};
 	auto* directory = nodeOf(parent);
+	aboutToChange(*directory, name);
 	replyDone(request, together(std::move(Request{UnlinkAt}.add(directory->fid).add(name).add(flags))),
 			[directory, name = std::string{name}] { changeNames(*directory, name, false); });
 }
@@ -1121,23 +1407,39 @@ void rename(fuse_req_t request, fuse_ino_t parent, char const* name, fuse_ino_t 
 	auto* from = nodeOf(parent);
 	auto* to = nodeOf(newParent);
 	std::lock_guard lock{state};
+	aboutToChange(*from, name);
+	aboutToChange(*to, newName);
 	changeNames(*to, newName, true);
 	replyDone(request, together(std::move(Request{RenameAt}.add(from->fid).add(name).add(to->fid).add(newName))),
-			[from, name = std::string{name}] { changeNames(*from, name, false); });
+			[=, name = std::string{name}, newName = std::string{newName}] {
+		changeNames(*from, name, false);
+		if (auto const child = from->children.find(name); child != from->children.end()) {
+			to->children[newName] = {child->second.inode, {}};  // To find the node when it changes again
+			from->children.erase(name);
+		}
+	});
 }
 
 void finishDirectory(OpenDirectory* directory) {
 	if (directory->pending > 0) return;
-	if (directory->isComplete && !directory->error && !directory->isLearned) {
+	if (directory->isComplete && !directory->error && !directory->isLearned && !directory->isReleased) {
 		directory->isLearned = true;
 		std::set<std::string, std::less<>> names;
 		for (auto const& entry : directory->entries) names.insert(entry.name);
-		learnNames(*directory->node, std::move(names));
+		if (options.news) {  // So that it can be used again
+			auto const listing = std::make_shared<std::deque<Entry>>(directory->entries);
+			for (auto& entry : *listing) entry.fid = NoFid;
+			directory->node->names.reset();
+			learnNames(*directory->node, std::move(names), directory->since);
+			if (directory->node->isWatched && directory->node->names) directory->node->listing = listing;
+		} else {
+			learnNames(*directory->node, std::move(names), directory->since);
+		}
 	}
 	for (auto& what : std::exchange(directory->waiting, {})) what();
 	if (directory->isReleased) {
 		for (auto const& entry : directory->entries) if (entry.fid != NoFid) server->clunk(entry.fid);
-		server->clunk(directory->fid);
+		if (directory->fid != NoFid) server->clunk(directory->fid);
 		delete directory;
 	}
 }
@@ -1150,6 +1452,7 @@ void takeListing(OpenDirectory* directory, Response& response) {
 		directory->isComplete = true;
 		return;
 	}
+	if (directory->isReleased) return;  // The kernel may have forgotten the node
 	uint64_t next = 0;
 	std::vector<Request> requests;
 	size_t const first = directory->entries.size();
@@ -1165,7 +1468,8 @@ void takeListing(OpenDirectory* directory, Response& response) {
 		if (entry.name != "." && entry.name != "..") {
 			entry.fid = server->newFid();
 			requests.push_back(walk(directory->node->fid, entry.fid, entry.name));
-			requests.push_back(getAttr(entry.fid));
+			requests.push_back(getAttrAndWatch(entry.fid));
+			entry.since = changeCount;
 		}
 		directory->entries.push_back(std::move(entry));
 	}
@@ -1201,8 +1505,18 @@ void takeListing(OpenDirectory* directory, Response& response) {
 
 void opendir(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
 	auto const opened = *info;
+	std::lock_guard lock{state};
 	auto* directory = new OpenDirectory;
 	directory->node = nodeOf(inode);
+	directory->since = changeCount;
+	if (directory->node->listing && hasKnownNames(*directory->node)) {
+		directory->entries = *directory->node->listing;
+		directory->isComplete = directory->isLearned = true;
+		auto reply = opened;
+		reply.fh = reinterpret_cast<uint64_t>(directory);
+		fuse_reply_open(request, &reply);
+		return;
+	}
 	directory->fid = server->newFid();
 	server->send(together(walk(directory->node->fid, directory->fid),
 			std::move(Request{LOpen}.add(directory->fid).add(uint32_t{O_RDONLY | O_DIRECTORY})),
@@ -1251,8 +1565,15 @@ void list(fuse_req_t request, size_t size, off_t offset, fuse_file_info* info, b
 			};
 			if (fuse_add_direntry_plus(request, nullptr, 0, entry.name.c_str(), &known, next) > size - used) break;
 			if (withAttributes && entry.fid != NoFid) {
-				known = entryOf(*remember(entry.fid, entry.attributes));
+				auto* const node = remember(entry.fid, entry.attributes, entry.since);
 				entry.fid = NoFid;
+				learnChild(*directory->node, entry.name, entry.attributes.st_ino, entry.since);
+				known = entryOf(*node, *directory->node, entry.name);
+			} else if (withAttributes && knownChild(*directory->node, entry.name)) {
+				if (auto* const node = lastChild(*directory->node, entry.name); node && isKnown(*node)) {
+					++node->lookups;
+					known = entryOf(*node, *directory->node, entry.name);
+				}
 			}
 			used += add();
 		}
@@ -1304,19 +1625,30 @@ std::string negotiate(char const* version) {
 /// Agree on the version and attach the root. The only place that waits for the server.
 bool attach(char const* user, char const* tree) {
 	bool isAccepted = false;
-	options.ordered = options.ordered && negotiate("9P2000.L+ordered") == "9P2000.L+ordered";
+	auto const proposed = options.news ? "9P2000.L+ordered+changes" : "9P2000.L+ordered";
+	auto const answer = options.ordered ? negotiate(proposed) : std::string{};
+	options.ordered = answer == "9P2000.L+ordered" || answer == "9P2000.L+ordered+changes";
+	options.news = options.news && answer == "9P2000.L+ordered+changes";
 	if (!options.ordered) {
 		// The server may do things in another order: ask one thing at a time
 		options.batch = false;
 		if (negotiate("9P2000.L") != "9P2000.L") return false;
 	}
 	fprintf(stderr, "fuse9p: the server %s\n", options.ordered ? "keeps requests in order" : "promises no order: slower");
+	fprintf(stderr, "fuse9p: the server %s\n", options.news ? "tells what others change" : "does not tell what others change");
 	root.fid = server->newFid();
 	server->send(together(std::move(Request{Attach}.add(root.fid).add(NoFid).add(user).add(tree).add(NoFid))),
 			[&](Responses& responses) { isAccepted = !responses[0].error(); });
 	if (!server->receiveOne() || !isAccepted) return false;
-	server->send(together(getAttr(root.fid)),
-			[&](Responses& responses) { isAccepted = readAttributes(responses[0], root.attributes); });
+	if (options.news) {
+		newsFid = server->newFid();
+		server->send(together(walk(root.fid, newsFid, "/changes")),
+				[&](Responses& responses) { options.news = !responses[0].error(); });
+		if (!server->receiveOne()) return false;
+		if (options.news) listen();
+	}
+	server->send(together(getAttrAndWatch(root.fid)),
+			[&](Responses& responses) { isAccepted = readAttributes(responses[0], root, changeCount); });
 	return server->receiveOne() && isAccepted;
 }
 
@@ -1371,10 +1703,15 @@ int main(int argc, char** argv) {
 		else if (name == "--window") options.window = static_cast<unsigned>(atoi(value));
 		else if (name == "--debug") fuseOptions += ",debug";
 		else if (name == "--timeout") options.timeout = atof(value);
+		else if (name == "--no-news") options.news = false;
+		else if (name == "--remember") options.remember = atof(value);
+		else if (name == "--silence") options.silence = atof(value);
+		else if (name == "--kernel-time") options.kernelTime = atof(value);
 		else if (all.substr(0, 2) == "--") return fail("unknown option, see README.md");
 		else places.push_back(argv[i]);
 	}
 	if (!options.serverChecks) fuseOptions += ",default_permissions";
+	if (options.remember < 0 || options.silence <= 0 || options.kernelTime < 0) return fail("a time is not possible");
 	error e{};
 	remote from{};
 	if (places.size() != 2 || !tls.certificate || !tls.key) {
@@ -1436,6 +1773,7 @@ int main(int argc, char** argv) {
 		fuse_session_exit(session);
 	}};
 	receiver.detach();
+	if (options.news) std::thread{keepInTouch}.detach();
 	int const result = serve();
 	fuse_session_unmount(session);
 	_exit(result ? 1 : 0);

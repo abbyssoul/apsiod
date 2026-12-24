@@ -112,6 +112,30 @@ With nothing in memory, no file server can beat the lower one of network and dis
 Two servers were measured as well, on 24 December, each once as the server and once as the client. See
 [Between two servers](nfs-comparison.md#between-two-servers).
 
+## The run about news of changes
+
+**Status:** done on 24 December 2026, between two servers, each once as the server and once as the client. The questions
+and expectations were written before. The figures are in the [comparison](nfs-comparison.md#between-two-servers-again).
+
+| System | Server | Client |
+| --- | --- | --- |
+| `nfs-mtls` | Linux | Linux |
+| `fuse-other` | libkasofs a90ef89, libapsio 11ff3c0: before both changes | `fuse9p`, gets no news from this server |
+| `fuse-no-news` | libkasofs 0fa9339, libapsio d2f779d: faster code | `fuse9p --no-news` |
+| `fuse-sync` | the same | `fuse9p`, with news |
+
+All three put files on the disk when they are closed. The server's memory is warm.
+
+1. **Is repeated work faster than with NFS here too?** The `again` tests, 35 seconds after the first time, 4 rounds. In
+   the virtual machine, `git status` took 8% of the time of NFS with a round trip of 0.7 ms.
+   *Yes: 4 to 5% for `git status`. Only names that do not exist were faster with NFS, in one direction.*
+2. **Does work for the first time stay as fast with news?** All other tests, 5 rounds, `fuse-sync` against `fuse-no-news`.
+   The limit is 5%. Expected are 1 to 3% for small files.
+   *Mostly. Creating files was 6% slower in all rounds of one direction. In the other, results vary too much to tell.*
+3. **Does the faster code of the server show?** `fuse-no-news` against `fuse-other`. Expected is no difference in time, as
+   the network takes most of it. If there is one, it is in the processor time of the server.
+   *No difference in most tests. Reading small files was 10 to 22% faster in some.*
+
 ## For the next time
 
 - Measure with more than one version of the kernel on the client. An error of the client showed only with Linux 7.3.

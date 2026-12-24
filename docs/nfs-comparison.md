@@ -2,9 +2,9 @@
 
 Measured in December 2026, with apsiod 0.1.0 and the NFS server of Linux 6.17. **With the 9P client of the Linux kernel,
 apsiod is not faster than NFS. With an [experimental client](#a-client-that-does-not-wait), it is as fast or faster in
-most tests on a 1 Gb/s network**, also [between real computers](#two-real-computers). NFS is faster at writing one
-large file, and with 16 programs that read small blocks. The next sections are about the kernel's client, in a virtual
-machine.
+most tests on a 1 Gb/s network**, also [between real computers](#two-real-computers). When work is
+[repeated](#work-that-is-repeated), `git status` and `make` take about a twentieth of the time. The next sections are
+about the kernel's client, in a virtual machine.
 
 Several programs that use large files get about the same speed on a 1 Gb/s network. One program gets 70 to 75% of
 it, and work with many small files takes 4 to 40 times as long.
@@ -295,6 +295,78 @@ processor (28 threads, Linux 7.3), B an older one (8 threads, Linux 7.0). Median
 - **An error was found**: on Linux 7.3, the client read large files at half the speed, as it asked for everything twice.
   That kernel asks for up to 1 MiB at once, more than the client reads ahead in one request. The figures of "B serves"
   are from after the correction. Linux 6.17 and 7.0 are not affected, except for programs that read directly.
+
+## Work that is repeated
+
+The server can tell the [experimental client](../experiments/fuse/README.md#news-about-changes) what others change, so it
+remembers for a minute instead of 3 seconds. This is work done again after 35 seconds, in the virtual machine, in
+microseconds for each file or name. NFS uses mTLS.
+
+| Round trip 0.7 ms | NFS | Without news | With news |
+| --- | --- | --- | --- |
+| Attributes | 932 | 154 | 10 |
+| Read small files | 1711 | 924 | 821 |
+| `git status` | 1017 | 1115 | 78 |
+| Names that do not exist | 15 | 766 | 18 |
+| `make` with nothing to do | 1702 | 1506 | 62 |
+
+| Round trip 10 ms | NFS | Without news | With news |
+| --- | --- | --- | --- |
+| Attributes | 14410 | 5728 | 20 |
+| Read small files | 23498 | 12837 | 10681 |
+| `git status` | 16219 | 27513 | 1982 |
+| Names that do not exist | 327 | 10618 | 40 |
+| `make` with nothing to do | 23822 | 22286 | 399 |
+
+libapsio's [proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/change-notifications.md#results)
+explains the figures, and what it costs.
+
+### Between two servers, again
+
+The computers of [Between two servers](#between-two-servers), on 24 December 2026, with libkasofs 0fa9339 and libapsio
+d2f779d. 500 small files, medians of four rounds, again 35 seconds after the first time and in microseconds. NFS uses
+mTLS, and the trial puts files on the disk when they are closed.
+
+| | A serves: NFS | Without news | With news | B serves: NFS | Without news | With news |
+| --- | --- | --- | --- | --- | --- | --- |
+| Attributes | 637 | 74 | **7** | 459 | 53 | **11** |
+| Read small files | 994 | 411 | **377** | 795 | 440 | **413** |
+| `git status` | 665 | 381 | **22** | 482 | 442 | **26** |
+| Names that do not exist | 17 | 339 | **12** | **12** | 280 | 22 |
+| `make` with nothing to do | 1058 | 605 | **53** | 951 | 608 | **52** |
+
+- **`git status` and `make` take 4 to 6% of the time of NFS**, and with news 6 to 9% of the time without, in all rounds.
+- **Names that do not exist** were the weak point: 20 times as slow as NFS. Now it depends on the direction which of
+  the two is faster.
+- **Reading small files gains 9%** from the news, as each `open` asks the server. It takes 40 to 50% less time than with
+  NFS.
+
+Work for the first time, medians of five rounds:
+
+| | A serves: NFS | Before | Without news | With news | B serves: NFS | Before | Without news | With news |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Write a large file, MB/s | 112 | 115 | 115 | 115 | 110 | 115 | 115 | 115 |
+| Read a large file, MB/s | 115 | 116 | 116 | 116 | 115 | 116 | 116 | 116 |
+| Write 4 at once, MB/s | 113 | 115 | 115 | 115 | 112 | 115 | 115 | 115 |
+| Read 4 KiB somewhere, ms | 0.53 | 0.34 | 0.33 | 0.33 | 0.46 | 0.25 | 0.26 | 0.26 |
+| The same, by 16 programs, /s | 18800 | 18000 | 19000 | 18100 | 17100 | 16500 | 16500 | 16400 |
+| Create a file of 4 KiB, ms | 3.2 | 2.0 | 2.0 | 2.1 | 3.3 | 2.0 | 1.8 | 1.9 |
+| Open and read one, ms | 1.16 | 0.41 | 0.42 | 0.41 | 1.11 | 0.53 | 0.45 | 0.45 |
+| List a tree, per file, ms | 0.05 | 0.05 | 0.05 | 0.05 | 0.06 | 0.10 | 0.08 | 0.08 |
+| Remove a file, ms | 2.0 | 0.62 | 0.64 | 0.64 | 2.1 | 0.55 | 0.52 | 0.56 |
+| Unpack with `tar`, per file, ms | 4.9 | 2.5 | 2.5 | 2.5 | 5.0 | 2.1 | 2.0 | 2.2 |
+| Search with `grep`, per file, ms | 1.51 | 0.54 | 0.60 | 0.57 | 1.40 | 0.57 | 0.56 | 0.62 |
+
+*Before* is the server with libkasofs a90ef89 and libapsio 11ff3c0. The other two columns use the new server.
+
+- **One writer of a large file is now faster than with NFS**, by 3 to 5% in all ten rounds. It was 3 to 4% slower in the
+  earlier run. *Before* has that already: it is from the improvements of large writes. Files of 2 GiB were not measured.
+- **The news costs little here:** in most tests, the difference is within what two equal runs differ by. The exception is
+  creating files with A as the server: 6% slower, in all five rounds. With B it was 9% faster in the median. On one
+  computer, it costs 13 µs for each file, with the same messages, so the reason for the 6% is not known.
+- **The faster code of the server makes no clear difference** to the time in most tests, as expected. Opening and
+  reading small files was faster in all rounds with B as the server, by 22%, and by 10% when repeated with A. But `grep`
+  was 7% slower with A. The processor time of the server is too small to tell apart from what else runs there.
 
 ## Without copies
 

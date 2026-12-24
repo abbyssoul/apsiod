@@ -323,6 +323,7 @@ measure() {
 		[9p]="${MOUNT_9PS:-mount.9ps} $SERVER:/files $mnt -o $tls,access=any"
 		[fuse]="$fuse"
 		[fuse-sync]="$fuse --sync-on-close"
+		[fuse-no-news]="$fuse --sync-on-close --no-news"
 		[fuse-other]="$fuse --sync-on-close --port=$other_port"
 	)
 
