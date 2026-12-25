@@ -176,17 +176,17 @@ makePolicy(Config const& config, std::string const& userName, bool isLocal) {
 
 apsio::TlsConfig
 toTlsConfig(Config const& config) {
-	auto const&		  files = config.tls;
-	apsio::TlsConfig tls{};
-	tls.certificateChainFile = toString(files.certificate);
-	tls.privateKeyFile		 = toString(files.key);
-	tls.userAuthoritiesFile	 = toString(files.userAuthorities);
-	tls.userDomain			 = toString(files.userDomain);
-	tls.revocationListFile	 = toString(files.revoked);
-	tls.pinnedKeysFile		 = toString(files.pinnedKeys);
-	tls.usesKernel			 = !config.usesKernelTls || *config.usesKernelTls;
+	auto const& files = config.tls;
 
-	return tls;
+	return apsio::TlsConfig{
+		.certificateChainFile = toString(files.certificate),
+		.privateKeyFile		  = toString(files.key),
+		.userAuthoritiesFile  = toString(files.userAuthorities),
+		.userDomain			  = toString(files.userDomain),
+		.revocationListFile	  = toString(files.revoked),
+		.pinnedKeysFile		  = toString(files.pinnedKeys),
+		.usesKernel			  = !config.usesKernelTls || *config.usesKernelTls,
+	};
 }
 
 /// Threads that the server gets. A gateway has nothing to do for them, and a check serves nobody.

@@ -5,7 +5,7 @@ files are the work of libapsio and libkasofs: fix those there.
 
 Read [the C++ coding conventions](docs/coding_convention.md) before writing or reviewing C++ in this repository.
 They are [libsolace](https://github.com/abbyssoul/libsolace)'s conventions with this project's specifics.
-Apply them to all code and tests. Keep changes local and keep the code buildable as C++17 through C++23.
+Apply them to all code and tests. Keep changes local and require C++23 or newer.
 
 - Follow the [library design principles](docs/coding_convention.md#library-design-principles). Prefer fixed-size
   storage for known counts. The application owns threads, process lifetime and logging destinations.

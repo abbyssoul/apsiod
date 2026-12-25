@@ -33,13 +33,13 @@ class ApsiodConan(ConanFile):
 
     @property
     def _min_cppstd(self):
-        return 17
+        return 23
 
     @property
     def _compilers_minimum_version(self):
         return {
-            "gcc": "8",
-            "clang": "7",
+            "gcc": "13",
+            "clang": "16",
         }
 
     @property

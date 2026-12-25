@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.20)
 # A Conan build passes the version on the command line. Standalone builds can do the same.
 set(APSIOD_CORE_VERSION "0.1.0")
 if(APSIOD_VERSION)

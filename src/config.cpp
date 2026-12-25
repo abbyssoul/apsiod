@@ -195,7 +195,7 @@ struct Reader {
 	}
 
 	StringLiteral readShare(StringView value) noexcept {
-		auto const nameEnd	= std::find_if(value.begin(), value.end(), isBlank);
+		auto const nameEnd	= std::ranges::find_if(value, isBlank);
 		auto const nameSize = static_cast<StringView::size_type>(nameEnd - value.begin());
 		auto const share	= Share{value.substring(0, nameSize), value.substring(nameSize).trim()};
 
@@ -205,10 +205,8 @@ struct Reader {
 		if (!isAbsolutePath(share.directory) && !isInHome(share.directory)) {
 			return "it has to be a name and an absolute path";
 		}
-		for (auto const& other : config.shares) {
-			if (other.name.equals(share.name)) {
-				return "another one has the same name";
-			}
+		if (std::ranges::contains(config.shares, share.name, &Share::name)) {
+			return "another one has the same name";
 		}
 
 		return config.shares.add(share) ? StringLiteral{} : StringLiteral{"there are too many"};

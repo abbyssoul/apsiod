@@ -25,7 +25,7 @@ It is a thin program around [libapsio](https://github.com/abbyssoul/libapsio), w
 
 ## Quickstart
 
-It runs on Linux. To build it you need Conan 2, CMake, and GCC or Clang with C++17:
+It runs on Linux. To build it you need Conan 2, CMake 3.20 or newer, and GCC or Clang with a C++23 standard library:
 
 ```shell
 bash ci/export-deps.sh  # Libraries that are not released yet

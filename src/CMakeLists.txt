@@ -4,6 +4,7 @@ add_library(${PROJECT_NAME}_core STATIC
         daemon.cpp
         serviceManager.cpp
     )
+target_compile_features(${PROJECT_NAME}_core PUBLIC cxx_std_23)
 target_include_directories(${PROJECT_NAME}_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(${PROJECT_NAME}_core PUBLIC libapsio::libapsio PRIVATE libkvic::libkvic)
 
