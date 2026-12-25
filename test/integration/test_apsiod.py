@@ -21,6 +21,7 @@
 It needs the openssl command, to make certificates for each run.
 """
 
+import concurrent.futures
 import hashlib
 import os
 import pwd
@@ -143,8 +144,8 @@ class Client:
         assert (reply, tag) == (kind + 1, self.tag), (reply, tag)
         return payload
 
-    def version(self):
-        return self.call(100, struct.pack("<I", 65536) + self.text("9P2000"))
+    def version(self, size=65536):
+        return self.call(100, struct.pack("<I", size) + self.text("9P2000"))
 
     def attach(self, tree, user=USER.pw_name):
         return self.call(104, struct.pack("<II", 0, NOFID) + self.text(user) + self.text(tree))
@@ -559,6 +560,95 @@ class ServeTest(DaemonTestCase):
         daemon.send_signal(signal.SIGHUP)
         self.wait_for_log(daemon, "read again")
         self.connect_unix().connection.close()
+
+    @staticmethod
+    def count_threads(daemon):
+        return len(os.listdir(f"/proc/{daemon.pid}/task"))
+
+    def test_threads(self):
+        """The settings decide how many there are, besides the one that serves."""
+        for changes, count in (({}, 16), ({"file_threads": 0}, 0), ({"file_threads": 2, "send_threads": 3}, 5)):
+            with self.subTest(changes):
+                daemon = self.start(self.local_settings(**changes), f"threads-{count}")
+                self.assertEqual(1 + count, self.count_threads(daemon))
+                with self.connect_unix() as client:
+                    client.attach("home")
+                self.stop(daemon)
+
+    def large_file(self):
+        data = os.urandom(3 * 1024 * 1024)
+        with open(self.path("home/large"), "wb") as file:
+            file.write(data)
+        os.chmod(self.path("home/large"), 0o644)
+        return data
+
+    def test_large_reads(self):
+        """With and without threads to send, over both kinds of endpoints."""
+        data = self.large_file()
+        part = 1024 * 1024
+        for kind, threads in ((k, t) for k in ("tls", "unix") for t in (0, 3)):
+            with self.subTest(kind, threads=threads):
+                settings = self.tls_settings if kind == "tls" else self.local_settings
+                connect = self.connect_tls if kind == "tls" else self.connect_unix
+                daemon = self.start(settings(send_threads=threads), f"large-{kind}-{threads}")
+
+                def read_all():
+                    with connect() as client:
+                        client.version(part + 24)
+                        client.attach("home")
+                        client.walk(1, "large")
+                        client.open(1)
+                        received = b""
+                        while more := client.read(1, part, len(received)):  # A response can have less than asked for
+                            received += more
+                        return received
+
+                with concurrent.futures.ThreadPoolExecutor(8) as readers:
+                    for result in [readers.submit(read_all) for _ in range(16)]:
+                        self.assertTrue(data == result.result())
+                self.stop(daemon)
+
+    def test_clients_that_vanish(self):
+        """Clients that leave in the middle of large responses harm nobody else."""
+        data = self.large_file()
+        part = 1024 * 1024
+        for kind in ("tls", "unix"):
+            with self.subTest(kind):
+                settings = self.tls_settings if kind == "tls" else self.local_settings
+                connect = self.connect_tls if kind == "tls" else self.connect_unix
+                daemon = self.start(settings(send_threads=3), f"vanish-{kind}")
+                descriptors = len(os.listdir(f"/proc/{daemon.pid}/fd")) if not IS_ROOT else None
+
+                def leave(number):
+                    client = connect()
+                    client.version(part + 24)
+                    client.attach("home")
+                    client.walk(1, "large")
+                    client.open(1)
+                    for tag in range(4):
+                        body = struct.pack("<IQI", 1, tag % 3 * part, part)
+                        client.connection.sendall(struct.pack("<IBH", 7 + len(body), 116, tag) + body)
+                    client.receive(1 + number * 40000)
+                    client.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    client.connection.close()
+
+                with concurrent.futures.ThreadPoolExecutor(8) as clients:
+                    list(clients.map(leave, range(48)))
+                self.wait_for_log(daemon, "Client disconnected", 48)
+                with connect() as client:
+                    client.version(part + 24)
+                    client.attach("home")
+                    client.walk(1, "large")
+                    client.open(1)
+                    received = client.read(1, part, part)
+                    self.assertLess(part // 2, len(received))
+                    self.assertTrue(data[part:part + len(received)] == received)
+                self.wait_for_log(daemon, "Client disconnected", 49)
+                if descriptors is not None:  # It keeps pipes to use them again
+                    pipes = sum(os.readlink(f"/proc/{daemon.pid}/fd/{fd}").startswith("pipe:")
+                                for fd in os.listdir(f"/proc/{daemon.pid}/fd"))
+                    self.assertGreaterEqual(descriptors + pipes, len(os.listdir(f"/proc/{daemon.pid}/fd")))
+                self.stop(daemon)
 
     def test_stops_with_clients(self):
         for number in (signal.SIGTERM, signal.SIGINT):

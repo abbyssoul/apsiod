@@ -38,6 +38,9 @@ constexpr uint32 MaxMemoryMiB = 1024 * 1024;
 /// A client that sends large messages needs up to this much, so less memory is of no use.
 constexpr uint32 MinMemoryMiB = 16;
 
+/// Most threads of one kind. More of them than this wait for each other, not for disks.
+constexpr uint16 MaxThreads = 256;
+
 /// Setting of one text.
 struct TextSetting {
 	StringLiteral key;
@@ -132,6 +135,12 @@ struct Reader {
 		if (key.equals("memory-mib")) {
 			return readNumber(key, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
 		}
+		if (key.equals("file-threads")) {
+			return readNumber(key, uint16{0}, MaxThreads, config.fileThreads);
+		}
+		if (key.equals("send-threads")) {
+			return readNumber(key, uint16{0}, MaxThreads, config.sendThreads);
+		}
 		if (key.equals("tls-kernel")) {
 			auto const isYes = value.equals("yes");
 			if (!isYes && !value.equals("no")) {
@@ -223,8 +232,9 @@ struct Reader {
 		return problem;
 	}
 
-	template <typename T>
-	StringLiteral readNumber(StringView key, T min, T max, T& dest) const noexcept {
+	/// @param dest A number, or an optional one.
+	template <typename T, typename Dest>
+	StringLiteral readNumber(StringView key, T min, T max, Dest& dest) const noexcept {
 		auto const number = source.getAs<T>(key);
 		if (!number || *number < min || *number > max) {
 			return "it is not a number in the valid range";
@@ -290,6 +300,13 @@ findMismatch(Config const& config) noexcept {
 		return Problem{0, "share", "it is missing: there is nothing to serve"};
 	}
 
+	if (config.isGateway() && config.fileThreads) {
+		return Problem{0, "file-threads", "it has no effect with 'forward': set it for the daemons of the users"};
+	}
+	if (config.isGateway() && config.sendThreads) {
+		return Problem{0, "send-threads", "it has no effect with 'forward': set it for the daemons of the users"};
+	}
+
 	auto const acceptsUnix = config.acceptsLocalUsers || config.acceptsGateway;
 	if (!config.acceptsCertificates && !acceptsUnix) {
 		return Problem{0, "auth", "it is missing: there is no default"};
@@ -306,6 +323,11 @@ findMismatch(Config const& config) noexcept {
 	}
 	if (config.acceptsGateway == config.gatewayUser.empty()) {
 		return Problem{0, "gateway-user", "it and 'auth: gateway' need each other"};
+	}
+
+	if (hasTls && !hasUnix && config.usesKernelTls && !*config.usesKernelTls && config.sendThreads
+		&& *config.sendThreads > 0) {
+		return Problem{0, "send-threads", "it has no effect with 'tls-kernel: no'"};
 	}
 
 	if (hasTls) {

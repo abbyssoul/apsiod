@@ -85,6 +85,8 @@ struct Config {
 	static constexpr Solace::uint32 MaxEndpoints = 8;
 	static constexpr Solace::uint32 MaxShares	 = 64;
 
+	static constexpr Solace::uint16 DefaultFileThreads = 16;
+
 	ShortList<Solace::DialString, MaxEndpoints> endpoints;
 	ShortList<Share, MaxShares>					shares;
 
@@ -102,6 +104,9 @@ struct Config {
 
 	Solace::uint16 maxClients{32};
 	Solace::uint32 memoryMiB{256};
+
+	Solace::Optional<Solace::uint16> fileThreads;  //!< "file-threads": DefaultFileThreads if it is not given
+	Solace::Optional<Solace::uint16> sendThreads;  //!< "send-threads": none if it is not given
 
 	bool isGateway() const noexcept { return !forwardTo.empty(); }
 };

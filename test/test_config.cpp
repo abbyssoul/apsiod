@@ -85,7 +85,9 @@ TEST(TestConfig, readsAllSettings) {
 											  "tls-revoked: /etc/revoked.crl\n"
 											  "tls-pinned-keys: /etc/pins\n"
 											  "max-clients: 7\n"
-											  "memory-mib: 512\n";
+											  "memory-mib: 512\n"
+											  "file-threads: 3\n"
+											  "send-threads: 5\n";
 	auto const result = parseConfig(view(text));
 	ASSERT_TRUE(result.isOk()) << result.getError();
 
@@ -111,6 +113,8 @@ TEST(TestConfig, readsAllSettings) {
 	EXPECT_EQ("/etc/pins", config.tls.pinnedKeys);
 	EXPECT_EQ(7U, config.maxClients);
 	EXPECT_EQ(512U, config.memoryMiB);
+	EXPECT_EQ(3U, *config.fileThreads);
+	EXPECT_EQ(5U, *config.sendThreads);
 }
 
 
@@ -120,6 +124,8 @@ TEST(TestConfig, hasDefaultsForLimitsOnly) {
 
 	EXPECT_EQ(32U, (*result).maxClients);
 	EXPECT_EQ(256U, (*result).memoryMiB);
+	EXPECT_TRUE((*result).fileThreads.isNone());
+	EXPECT_TRUE((*result).sendThreads.isNone());
 	EXPECT_FALSE((*result).acceptsCertificates);
 }
 
@@ -346,4 +352,32 @@ TEST(TestConfig, numbersAreChecked) {
 	}
 	EXPECT_EQ("none", problemOf(std::string{kLocal} + "max-clients: 65535\nmemory-mib: 1048576\n"));
 	EXPECT_EQ("none", problemOf(std::string{kLocal} + "max-clients: 1\nmemory-mib: 16\n"));
+
+	for (auto const* key : {"file-threads", "send-threads"}) {
+		for (auto const* value : {"-1", "257", "many"}) {
+			EXPECT_EQ(std::string{"line 4: '"} + key + "': it is not a number in the valid range",
+					  problemOf(std::string{kLocal} + key + ": " + value + "\n"))
+				<< value;
+		}
+		for (auto const* value : {"0", "256"}) {
+			EXPECT_EQ("none", problemOf(std::string{kLocal} + key + ": " + value + "\n")) << value;
+		}
+	}
+}
+
+
+TEST(TestConfig, threadsWithoutEffectAreAnError) {
+	auto const gateway = without(without(without(kValid, "listen: unix"), "share"), "auth") + "auth: certificate\n"
+						 "forward: /run/apsiod/users\n";
+	ASSERT_EQ("none", problemOf(gateway));
+	for (auto const* key : {"file-threads", "send-threads"}) {
+		EXPECT_EQ(std::string{"'"} + key + "': it has no effect with 'forward': set it for the daemons of the users",
+				  problemOf(gateway + key + ": 2\n"));
+	}
+
+	auto const tlsOnly =
+		without(without(kValid, "listen: unix"), "auth") + "auth: certificate\ntls-kernel: no\nsend-threads: ";
+	EXPECT_EQ("'send-threads': it has no effect with 'tls-kernel: no'", problemOf(tlsOnly + "2\n"));
+	EXPECT_EQ("none", problemOf(tlsOnly + "0\n"));
+	EXPECT_EQ("none", problemOf(std::string{kValid} + "tls-kernel: no\nsend-threads: 2\n"));  // For the Unix socket
 }

@@ -169,6 +169,27 @@ Most connections to one endpoint at a time, from 1 to 65535, by default 32.
 .BI memory-mib: " number"
 Most memory for messages, for all connections together, from 16 to 1048576 MiB,
 by default 256.
+Each client takes up to 16 KiB for each request that it has in progress, and
+keeps that.
+A larger message, of up to 1 MiB, takes its size only until it is dealt with.
+Without memory for one, clients wait for each other, which is slower.
+.SH THREADS
+One thread serves all clients, and leaves to others what would hold it up.
+A gateway has no use for them, so there these settings are refused.
+.TP
+.BI file-threads: " number"
+Threads that wait for disks, from 0 to 256, by default 16.
+With 0, a slow disk delays every client.
+.TP
+.BI send-threads: " number"
+Threads that send large responses, from 0 to 256, by default 0.
+With TLS this includes to encrypt them, if the kernel does that (see
+.BR tls-kernel ).
+Then several processors share the work of many clients that read large files, and
+small requests do not wait for it.
+It is of use on a network faster than about 10 Gb/s, or with many clients.
+More threads than processors are of no use.
+They are of no use for Unix sockets, where nothing is encrypted.
 .SH EXAMPLE
 .EX
 listen: tls:[::]:5640

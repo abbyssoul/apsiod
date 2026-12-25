@@ -43,7 +43,8 @@ char gConfigText[StringView::MaxSize];
 
 /// Read a whole file. @return Its text, or none after an error, which is reported.
 Optional<StringView>
-readFile(std::string const& path) {
+readFile(StringView configFile) {
+	auto const path = std::string{configFile.data(), configFile.size()};
 	auto const fd	 = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 	auto	   error = fd < 0 ? errno : 0;
 	size_t	   size	 = 0;
@@ -76,7 +77,7 @@ readFile(std::string const& path) {
 
 /// @return Exit code of the process. The service is not started again after EX_CONFIG, as that would not help.
 int
-serve(std::string const& path, bool checksOnly) {
+serve(StringView path, bool checksOnly) {
 	auto const text = readFile(path);
 	if (!text) {
 		return EX_CONFIG;
@@ -99,6 +100,7 @@ serve(std::string const& path, bool checksOnly) {
 	} else {
 		(*daemon)->run();
 	}
+
 	return EXIT_SUCCESS;
 }
 
@@ -131,7 +133,7 @@ main(int argc, char const* argv[]) {
 	}
 
 	try {
-		return serve(std::string{configFile.data(), configFile.size()}, checksOnly);
+		return serve(configFile, checksOnly);
 	} catch (std::exception const& e) {
 		std::cerr << "apsiod: " << e.what() << '\n';
 		return EXIT_FAILURE;

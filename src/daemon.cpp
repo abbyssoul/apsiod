@@ -141,7 +141,7 @@ findGateway(Config const& config) {
 	}
 
 	auto const		  name	  = toString(config.gatewayUser);
-	auto const* const account = getpwnam(name.c_str());	 // NOLINT(runtime/threadsafe_fn): there are no threads yet
+	auto const* const account = getpwnam(name.c_str());	 // NOLINT(runtime/threadsafe_fn): no other thread does this
 	if (!account) {
 		std::cerr << "The gateway user '" << name << "' has no account here\n";
 		return makeError(GenericError::PERM, "gateway-user");
@@ -189,17 +189,35 @@ toTlsConfig(Config const& config) {
 	return tls;
 }
 
+/// Threads that the server gets. A gateway has nothing to do for them, and a check serves nobody.
+uint16
+countThreads(Config const& config, Daemon::Mode mode, Optional<uint16> const& wanted, uint16 byDefault) {
+	if (config.isGateway() || mode == Daemon::Mode::Check) {
+		return 0;
+	}
+
+	return wanted ? *wanted : byDefault;
+}
+
+/// Start threads. @return Where they take their work from, or nothing if there are none.
+asio::any_io_executor
+start(std::optional<asio::thread_pool>& threads, uint16 count) {
+	return count > 0 ? asio::any_io_executor{threads.emplace(count).get_executor()} : asio::any_io_executor{};
+}
+
 }  // anonymous namespace
 
 
-Daemon::Daemon(Config const& config, User user)
+Daemon::Daemon(Config const& config, User user, Mode mode)
 	: _user{mv(user)}
 	, _keyFile{toString(config.tls.key)}
 	, _isGateway{config.isGateway()}
 	, _memory{MemoryManager::size_type{config.memoryMiB} * 1024 * 1024}
 	, _iocontext{1}
 	, _vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0555}}  // Nobody attaches as root, so nobody can change it
-	, _server{_iocontext, _vfs, _memory}
+	, _server{_iocontext, _vfs, _memory,
+			  apsio::Workers{start(_fileThreads, countThreads(config, mode, config.fileThreads, Config::DefaultFileThreads)),
+							 start(_sendThreads, countThreads(config, mode, config.sendThreads, 0))}}
 	, _stopSignals{_iocontext}
 	, _reloadSignals{_iocontext} {}
 
@@ -225,7 +243,8 @@ Daemon::make(Config const& config, Mode mode) {
 	}
 
 	allowManyFiles();
-	auto daemon = std::unique_ptr<Daemon>{new Daemon{config, {account->pw_name, account->pw_dir}}};
+	// Note, cant use std::make_unique<Daemon> because the constructor is private
+	auto daemon = std::unique_ptr<Daemon>{new Daemon{config, {account->pw_name, account->pw_dir}, mode}};
 	for (auto const& share : config.shares) {
 		if (auto shared = daemon->share(share); !shared) {
 			return shared.moveError();
@@ -252,7 +271,7 @@ Daemon::make(Config const& config, Mode mode) {
 		}
 	}
 
-	return apsio::Result<std::unique_ptr<Daemon>>{types::okTag, mv(daemon)};
+	return Ok(mv(daemon));
 }
 
 

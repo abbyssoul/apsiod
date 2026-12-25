@@ -31,8 +31,10 @@
 
 #include <asio/io_context.hpp>
 #include <asio/signal_set.hpp>
+#include <asio/thread_pool.hpp>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -72,7 +74,7 @@ private:
 		std::string home;
 	};
 
-	Daemon(Config const& config, User user);
+	Daemon(Config const& config, User user, Mode mode);
 
 	apsio::Result<void> share(Share const& share);
 	apsio::Result<void> listen(Config const& config, Solace::DialString const& endpoint,
@@ -91,13 +93,15 @@ private:
 	std::string _keyFile;  //!< Private key, or empty
 	bool		_isGateway;
 
-	// The order matters: the server is destroyed before what it uses
-	Solace::MemoryManager _memory;
-	asio::io_context	  _iocontext;
-	kasofs::Vfs			  _vfs;
-	apsio::Server		  _server;
-	asio::signal_set	  _stopSignals;
-	asio::signal_set	  _reloadSignals;
+	// The order matters: the server is destroyed before what it uses, and the threads before what they work on
+	Solace::MemoryManager			_memory;
+	asio::io_context				_iocontext;
+	kasofs::Vfs						_vfs;
+	std::optional<asio::thread_pool> _fileThreads;  //!< They wait for disks
+	std::optional<asio::thread_pool> _sendThreads;  //!< They send and encrypt what is large
+	apsio::Server					_server;
+	asio::signal_set				_stopSignals;
+	asio::signal_set				_reloadSignals;
 
 	std::vector<std::shared_ptr<apsio::Server::ConnectionListener>> _listeners;
 	std::vector<std::shared_ptr<apsio::Session>>					_sessions;
