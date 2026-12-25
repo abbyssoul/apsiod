@@ -21,7 +21,6 @@
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
-#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <iostream>
@@ -420,13 +419,13 @@ Daemon::terminate() {
 
 void
 Daemon::onSessionAccepted(DialString, std::shared_ptr<apsio::Session> session) {
-	_sessions.emplace_back(mv(session));  // The library logs who it is
+	_sessions.insert(mv(session));  // The library logs who it is
 }
 
 
 void
 Daemon::onSessionTerminated(std::shared_ptr<apsio::Session> session) {
-	_sessions.erase(std::remove(_sessions.begin(), _sessions.end(), session), _sessions.end());
+	_sessions.erase(session);
 	std::clog << "Client disconnected. Clients now: " << _sessions.size() << std::endl;
 }
 

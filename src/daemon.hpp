@@ -36,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 
@@ -104,7 +105,7 @@ private:
 	asio::signal_set				_reloadSignals;
 
 	std::vector<std::shared_ptr<apsio::Server::ConnectionListener>> _listeners;
-	std::vector<std::shared_ptr<apsio::Session>>					_sessions;
+	std::unordered_set<std::shared_ptr<apsio::Session>>				_sessions;
 };
 
 }  // End of namespace apsiod

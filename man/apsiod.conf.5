@@ -167,10 +167,14 @@ The log tells for each connection who encrypts.
 Most connections to one endpoint at a time, from 1 to 65535, by default 32.
 .TP
 .BI memory-mib: " number"
-Most memory for messages, for all connections together, from 16 to 1048576 MiB,
-by default 256.
-Each client takes up to 16 KiB for each request that it has in progress, and
-keeps that.
+Most memory for clients and their messages, for all connections together, from
+16 to 1048576 MiB, by default 256.
+A client that has one request at a time takes about 55 KiB with TLS, so the
+default is enough for about 4000 of them.
+Each further request that it has in progress takes up to 16 KiB, and it keeps
+that.
+Clients can take up to seven eighths of the limit, then new ones are refused.
+Open files, and data that the kernel has not sent yet, are not counted.
 A larger message, of up to 1 MiB, takes its size only until it is dealt with.
 Without memory for one, clients wait for each other, which is slower.
 .SH THREADS
