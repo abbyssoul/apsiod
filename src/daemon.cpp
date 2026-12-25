@@ -21,9 +21,13 @@
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
+#include <asio/post.hpp>
+
 #include <cerrno>
 #include <csignal>
+#include <exception>
 #include <iostream>
+#include <utility>  // std::exchange
 
 #include <pwd.h>
 #include <sys/resource.h>
@@ -218,10 +222,49 @@ Daemon::Daemon(Config const& config, User user, Mode mode)
 			  apsio::Workers{start(_fileThreads, countThreads(config, mode, config.fileThreads, Config::DefaultFileThreads)),
 							 start(_sendThreads, countThreads(config, mode, config.sendThreads, 0))}}
 	, _stopSignals{_iocontext}
-	, _reloadSignals{_iocontext} {}
+	, _reloadSignals{_iocontext} {
+	_hasFileThreads = _fileThreads.has_value();
+}
 
 
-Daemon::~Daemon() { terminate(); }
+Daemon::~Daemon() {
+	terminate();
+	_hasFileThreads = false;
+}
+
+
+/// Close a file on a thread that may wait for the disk.
+void
+Daemon::closeLater(int descriptor) noexcept {
+	struct Closing {
+		explicit Closing(int fd) noexcept
+			: descriptor{fd}
+		{}
+		Closing(Closing&& other) noexcept
+			: descriptor{std::exchange(other.descriptor, -1)}
+		{}
+		~Closing() {
+			if (descriptor >= 0) {
+				::close(descriptor);
+			}
+		}
+
+		void operator()() noexcept {}
+
+		int descriptor;
+	};
+
+	auto closing = Closing{descriptor};  // It is closed when this is destroyed, wherever that is
+	if (!_hasFileThreads) {
+		return;
+	}
+
+	try {
+		asio::post(*_fileThreads, mv(closing));
+	} catch (std::exception const&) {  // No memory: it is closed here
+	}
+}
+
 
 
 apsio::Result<std::unique_ptr<Daemon>>
@@ -282,7 +325,7 @@ Daemon::share(Share const& share) {
 	}
 
 	auto shared =
-		kasofs::HostFS::make(StringView{directory.data(), directory.size()})
+		kasofs::HostFS::make(StringView{directory.data(), directory.size()}, [this](int file) { closeLater(file); })
 			.then([this](std::unique_ptr<kasofs::HostFS>&& driver) { return _vfs.registerFilesystem(mv(driver)); })
 			.then([&](kasofs::VfsId id) { return _vfs.mount(_vfs.rootId(), share.name, id); })
 			.then([](kasofs::INode::Id) {});

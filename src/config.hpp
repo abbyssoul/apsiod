@@ -23,6 +23,7 @@
 #define APSIOD_CONFIG_HPP
 
 #include <solace/dialstring.hpp>
+#include <solace/inplaceVector.hpp>
 #include <solace/optional.hpp>
 #include <solace/result.hpp>
 #include <solace/stringView.hpp>
@@ -31,31 +32,6 @@
 
 
 namespace apsiod {
-
-/// A few values, stored in place.
-template <typename T, Solace::uint32 Capacity>
-struct ShortList {
-	/// @return False if the list is full.
-	[[nodiscard]]
-	bool add(T value) noexcept {
-		if (_size == Capacity) {
-			return false;
-		}
-		_values[_size++] = value;
-		return true;
-	}
-
-	T const* begin() const noexcept { return _values; }
-	T const* end() const noexcept { return _values + _size; }
-
-	Solace::uint32 size() const noexcept { return _size; }
-	bool		   empty() const noexcept { return _size == 0; }
-
-private:
-	T			   _values[Capacity]{};
-	Solace::uint32 _size{0};
-};
-
 
 /// A directory of this host, and the name that clients attach to.
 struct Share {
@@ -87,8 +63,8 @@ struct Config {
 
 	static constexpr Solace::uint16 DefaultFileThreads = 16;
 
-	ShortList<Solace::DialString, MaxEndpoints> endpoints;
-	ShortList<Share, MaxShares>					shares;
+	Solace::InplaceVector<Solace::DialString, MaxEndpoints> endpoints;
+	Solace::InplaceVector<Share, MaxShares>					shares;
 
 	bool usesSystemdSocket{false};  //!< "listen: systemd"
 

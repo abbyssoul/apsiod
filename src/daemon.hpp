@@ -33,6 +33,7 @@
 #include <asio/signal_set.hpp>
 #include <asio/thread_pool.hpp>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -84,6 +85,7 @@ private:
 	void				reload();
 	void				waitForReload();
 	void				terminate();
+	void				closeLater(int descriptor) noexcept;
 
 	// apsio::Observer interface
 	void onSessionAccepted(Solace::DialString endpoint, std::shared_ptr<apsio::Session> session) override;
@@ -97,6 +99,7 @@ private:
 	// The order matters: the server is destroyed before what it uses, and the threads before what they work on
 	Solace::MemoryManager			_memory;
 	asio::io_context				_iocontext;
+	std::atomic<bool>				_hasFileThreads{false};  //!< Files are closed until the end, so also without threads
 	kasofs::Vfs						_vfs;
 	std::optional<asio::thread_pool> _fileThreads;  //!< They wait for disks
 	std::optional<asio::thread_pool> _sendThreads;  //!< They send and encrypt what is large

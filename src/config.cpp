@@ -49,9 +49,12 @@ struct TextSetting {
 };
 
 constexpr TextSetting TlsSettings[] = {
-	{"tls-certificate", &TlsFiles::certificate, true}, {"tls-key", &TlsFiles::key, true},
-	{"tls-user-ca", &TlsFiles::userAuthorities, true}, {"tls-user-domain", &TlsFiles::userDomain, false},
-	{"tls-revoked", &TlsFiles::revoked, true},		   {"tls-pinned-keys", &TlsFiles::pinnedKeys, true},
+	{"tls-certificate", &TlsFiles::certificate, true},
+	{"tls-key", &TlsFiles::key, true},
+	{"tls-user-ca", &TlsFiles::userAuthorities, true},
+	{"tls-user-domain", &TlsFiles::userDomain, false},
+	{"tls-revoked", &TlsFiles::revoked, true},
+	{"tls-pinned-keys", &TlsFiles::pinnedKeys, true},
 };
 
 
@@ -191,7 +194,7 @@ struct Reader {
 			return "the path of a socket has to be absolute";
 		}
 
-		return config.endpoints.add(*endpoint) ? StringLiteral{} : StringLiteral{"there are too many"};
+		return config.endpoints.push_back(*endpoint) ? StringLiteral{} : StringLiteral{"there are too many"};
 	}
 
 	StringLiteral readShare(StringView value) noexcept {
@@ -209,7 +212,7 @@ struct Reader {
 			return "another one has the same name";
 		}
 
-		return config.shares.add(share) ? StringLiteral{} : StringLiteral{"there are too many"};
+		return config.shares.push_back(share) ? StringLiteral{} : StringLiteral{"there are too many"};
 	}
 
 	StringLiteral readAuth(StringView value) noexcept {

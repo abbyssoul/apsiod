@@ -93,15 +93,15 @@ TEST(TestConfig, readsAllSettings) {
 
 	auto const& config = *result;
 	ASSERT_EQ(2U, config.endpoints.size());
-	EXPECT_EQ("::", config.endpoints.begin()[0].address);
-	EXPECT_EQ("5640", config.endpoints.begin()[0].service);
-	EXPECT_EQ("/run/apsiod/socket", config.endpoints.begin()[1].address);
+	EXPECT_EQ("::", config.endpoints[0].address);
+	EXPECT_EQ("5640", config.endpoints[0].service);
+	EXPECT_EQ("/run/apsiod/socket", config.endpoints[1].address);
 
 	ASSERT_EQ(2U, config.shares.size());
-	EXPECT_EQ("home", config.shares.begin()[0].name);
-	EXPECT_EQ("/home/alice", config.shares.begin()[0].directory);
-	EXPECT_EQ("photos", config.shares.begin()[1].name);
-	EXPECT_EQ("/srv/photos of alice", config.shares.begin()[1].directory);
+	EXPECT_EQ("home", config.shares[0].name);
+	EXPECT_EQ("/home/alice", config.shares[0].directory);
+	EXPECT_EQ("photos", config.shares[1].name);
+	EXPECT_EQ("/srv/photos of alice", config.shares[1].directory);
 
 	EXPECT_TRUE(config.acceptsCertificates);
 	EXPECT_TRUE(config.acceptsLocalUsers);
@@ -169,8 +169,8 @@ TEST(TestConfig, readsServerBehindGateway) {
 	EXPECT_FALSE((*result).acceptsLocalUsers);
 	EXPECT_FALSE((*result).isGateway());
 	EXPECT_EQ("apsiod", (*result).gatewayUser);
-	EXPECT_EQ("~", (*result).shares.begin()[0].directory);
-	EXPECT_EQ("~/Music", (*result).shares.begin()[1].directory);
+	EXPECT_EQ("~", (*result).shares[0].directory);
+	EXPECT_EQ("~/Music", (*result).shares[1].directory);
 
 	auto const mismatch = "'gateway-user': it and 'auth: gateway' need each other";
 	EXPECT_EQ(mismatch, problemOf(text));
@@ -191,7 +191,7 @@ TEST(TestConfig, acceptsWindowsLineEnds) {
 	auto const text	  = std::string{"listen: unix:/s\r\nshare: a /b\r\nauth: local\r\n"};
 	auto const result = parseConfig(view(text));
 	ASSERT_TRUE(result.isOk());
-	EXPECT_EQ("/b", (*result).shares.begin()->directory);
+	EXPECT_EQ("/b", (*result).shares[0].directory);
 }
 
 

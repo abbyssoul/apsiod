@@ -169,8 +169,8 @@ Most connections to one endpoint at a time, from 1 to 65535, by default 32.
 .BI memory-mib: " number"
 Most memory for clients and their messages, for all connections together, from
 16 to 1048576 MiB, by default 256.
-A client that has one request at a time takes about 55 KiB with TLS, so the
-default is enough for about 4000 of them.
+A client that has one request at a time takes about 76 KiB with TLS, so the
+default is enough for about 3000 of them.
 Each further request that it has in progress takes up to 16 KiB, and it keeps
 that.
 Clients can take up to seven eighths of the limit, then new ones are refused.

@@ -34,6 +34,38 @@ systemctl status apsiod@alice
 
 The log, with who connects and who is refused, is in `journalctl -u apsiod@alice`.
 
+### With many clients
+
+These are for a server that is busy. Measure before and after, as they do not help everyone.
+
+- **Small requests that wait behind large ones.** While some clients read or write large files without a pause, the
+  answers to the others wait in the queue of the network card: 12 ms at 1 Gb/s, with the default `pfifo_fast`. `fq` has
+  a queue for each connection:
+
+  ```shell
+  sudo tc qdisc replace dev eth0 root fq limit 300000
+  ```
+
+  On a Raspberry Pi 5, half of the small requests then took less than 2.8 ms instead of 12, and clients wrote twice as
+  much. But the slowest 1% got worse, from 39 to 216 ms, so leave it if those matter more. The limit is for all
+  connections together, in packets. The default is 10,000, which is little for thousands of clients: what does not fit
+  is dropped, and sent again. That was not measured.
+  This is gone after a restart of the computer. To keep it, put `[FairQueueing]` with `PacketLimit=300000` into the
+  `.network` file of systemd-networkd, if that manages the network.
+- **A core for the network card.** Some computers, such as the Raspberry Pi 5, handle everything from the network card on
+  core 0. If the thread of apsiod runs there too, they share it. Keep it on the others: `sudo systemctl edit
+  apsiod@alice`, and add:
+
+  ```
+  [Service]
+  CPUAffinity=1-3
+  ```
+
+  On the Pi, mixed work of 1,000 clients went from 9,500 to 13,400 requests/s, all that the network carries. It is of no
+  use where interrupts are spread over the cores: `grep eth0 /proc/interrupts` shows that.
+
+The [load test on a Raspberry Pi](load-test-arm.md) has the measurements.
+
 ## Several users
 
 A gateway lets all users in through one port. It runs as an account of its own, which `make install` describes to
