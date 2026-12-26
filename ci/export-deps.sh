@@ -30,12 +30,12 @@ export_dependency() {
 }
 
 export_dependency libsolace bc002cd34a39f4e9f9f6714efba8775e03205398
-export_dependency libtextparse 7c9c70609d84f8a8ef9a64a442ad62672bb0b91b
+export_dependency libtextparse 8ad0d999534ea8d1b5617d5a44a2ba42ec03e7d6
 export_dependency libstyxe fd63c57fb2d1da3b8bd9d9579183f85fc42673aa
 export_dependency libkasofs 4311ce89dc8cc91c0e8716830c981be7bfc25aec
 export_dependency libapsio 9b74ff1deaeefb8a32118d064efcb7c04b0a247c
-export_dependency libkvic 48e4d9eed57223b99baa6b218a01ebc72f36c4f6
-export_dependency libclime b7a5b9339bcbc647b07850d220a4be2c1df59d9f
+export_dependency libkvic 046bb259b7ed46ae8b6b09d69fe175cd09ae22a2
+export_dependency libclime 6c66de3d8b0cb25c99731fe30817d04c5e3baa4d
 
 # OpenSSL with TLS in the kernel, once the pinned libapsio has the script for it
 openssl="${DEPS_SOURCE:-${DEPS_WORK:-build/deps}}/libapsio/ci/export-openssl.sh"
