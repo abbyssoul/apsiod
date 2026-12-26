@@ -25,6 +25,7 @@ include(GNUInstallDirs)
 find_package(libapsio CONFIG REQUIRED)
 find_package(libclime CONFIG REQUIRED)
 find_package(libkvic CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")

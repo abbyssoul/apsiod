@@ -22,6 +22,8 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
 - A setting that is not understood, or has no effect, stops the start. Never warn and go on: an administrator would
   think that files are protected. New settings need unit tests, a line in `man/apsiod.conf.5`, and if useful one in
   `docs/example.conf`.
+- Log through `Log`, never to stderr directly: whoever serves clients must not wait for whoever reads the log. Keep
+  `discard_new`: with spdlog's default, `block`, a log that nobody read stopped the server for everybody.
 - One daemon serves the files of one user, the one that runs it, and refuses root. The library accesses all files as
   the user of the process, so letting anyone else in would give them that user's rights.
 - Several users have a gateway, which only passes connections on, and a daemon each. Whatever needs root is left to

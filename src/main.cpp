@@ -15,16 +15,19 @@
  */
 #include "config.hpp"
 #include "daemon.hpp"
+#include "log.hpp"
 
 #include <clime/parser.hpp>
-#include <kvic/kvic.hpp>
 
 #include <solace/output_utils.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <system_error>
 
@@ -37,30 +40,26 @@ using namespace Solace;
 
 namespace {
 
-/// Text of the configuration file. It lives as long as the process, as the settings refer to it.
-char gConfigText[StringView::MaxSize];
-
-
-/// Read a whole file. @return Its text, or none after an error, which is reported.
-Optional<StringView>
-readFile(StringView configFile) {
-	auto const path = std::string{configFile.data(), configFile.size()};
+/// Read a whole file. @return Its text, or nullopt after an error, which is reported.
+std::optional<std::string>
+readFile(StringView configFile, apsiod::Log& log) {
+	auto const path	 = std::string{configFile.data(), configFile.size()};
 	auto const fd	 = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 	auto	   error = fd < 0 ? errno : 0;
-	size_t	   size	 = 0;
+	auto	   text	 = std::string{};
+	char	   chunk[4096];
 	while (error == 0) {
-		char	   probe;
-		auto const isFull = size == sizeof(gConfigText);
-		auto const count  = isFull ? ::read(fd, &probe, 1) : ::read(fd, gConfigText + size, sizeof(gConfigText) - size);
+		auto const remaining = StringView::MaxSize - text.size();
+		auto const count	 = ::read(fd, chunk, remaining == 0 ? 1 : std::min(sizeof(chunk), remaining));
 		if (count == 0) {
 			break;
 		}
 		if (count < 0) {
 			error = errno == EINTR ? 0 : errno;
-		} else if (isFull) {
+		} else if (remaining == 0) {
 			error = EFBIG;
 		} else {
-			size += static_cast<size_t>(count);
+			text.append(chunk, static_cast<size_t>(count));
 		}
 	}
 	if (fd >= 0) {
@@ -68,29 +67,33 @@ readFile(StringView configFile) {
 	}
 
 	if (error != 0) {
-		std::cerr << "Can not read '" << path << "': " << std::generic_category().message(error) << '\n';
-		return none;
+		log.error("Can not read '{}': {}", path, std::generic_category().message(error));
+		return std::nullopt;
 	}
-	return StringView{gConfigText, size};
+	return text;
 }
 
 
 /// @return Exit code of the process. The service is not started again after EX_CONFIG, as that would not help.
 int
 serve(StringView path, bool checksOnly) {
-	auto const text = readFile(path);
+	auto	   log	= apsiod::Log{};
+	auto const text = readFile(path, log);
 	if (!text) {
 		return EX_CONFIG;
 	}
 
-	auto const config = apsiod::parseConfig(*text);
+	auto const config = apsiod::parseConfig(StringView{text->data(), text->size()});
 	if (!config) {
-		std::cerr << path << ": " << config.getError() << '\n';
+		auto reason = std::ostringstream{};
+		reason << path << ": " << config.getError();
+		log.error("{}", reason.str());
 		return EX_CONFIG;
 	}
+	log.setLevel((*config).logLevel);
 
 	auto const mode	  = checksOnly ? apsiod::Daemon::Mode::Check : apsiod::Daemon::Mode::Serve;
-	auto const daemon = apsiod::Daemon::make(*config, mode);
+	auto const daemon = apsiod::Daemon::make(*config, log, mode);
 	if (!daemon) {  // It has said why
 		return EXIT_FAILURE;
 	}

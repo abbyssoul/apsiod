@@ -53,12 +53,15 @@ apsiod::notifyServiceManager(Solace::StringView message) noexcept {
 int
 apsiod::countInheritedSockets() noexcept {
 	auto const readNumber = [](char const* name) {
-		auto		number = 0;
-		auto const* text   = std::getenv(name);
-		if (text) {
-			std::from_chars(text, text + std::strlen(text), number);
+		auto const* const text = std::getenv(name);
+		if (!text) {
+			return 0;
 		}
-		return number;
+
+		auto			  number = 0;
+		auto const* const end	 = text + std::strlen(text);
+		auto const [ptr, ec]	 = std::from_chars(text, end, number);
+		return (ec == std::errc{} && ptr == end) ? number : 0;
 	};
 
 	// The variables may be meant for a parent: children inherit them

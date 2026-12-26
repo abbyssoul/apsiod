@@ -32,7 +32,8 @@ sudo systemctl enable --now apsiod@alice
 systemctl status apsiod@alice
 ```
 
-The log, with who connects and who is refused, is in `journalctl -u apsiod@alice`.
+The log, with who connects and who is refused, is in `journalctl -u apsiod@alice`. Add `-p warning` to see only errors
+and who was refused.
 
 ### With many clients
 

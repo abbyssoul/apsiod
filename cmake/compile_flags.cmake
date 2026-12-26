@@ -110,7 +110,7 @@ endif (WITH_VTABLE_VERIFY)
 # ---------------------------------
 # Keep standard floating-point semantics, including subnormals, infinities and signed zero.
 
-if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND NOT "MINGW")
+if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND NOT MINGW)
     # Gold linker is deprecated and no longer shipped by recent binutils: use it only when available.
     find_program(GOLD_LINKER ld.gold)
     if(GOLD_LINKER)

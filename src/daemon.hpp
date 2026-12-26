@@ -23,6 +23,7 @@
 #define APSIOD_DAEMON_HPP
 
 #include "config.hpp"
+#include "log.hpp"
 
 #include <apsio/server.hpp>
 
@@ -49,9 +50,20 @@ namespace apsiod {
  *
  * Or a gateway: it verifies the certificates of all users, and passes each connection to the daemon of its user.
  *
- * What goes wrong is written to std::cerr, along with the error that is returned.
+ * What goes wrong is logged, along with the error that is returned.
  */
 class Daemon final : private apsio::Observer {
+private:
+	struct PassKey {
+		explicit PassKey() = default;
+	};
+
+	/// The account that runs the daemon.
+	struct User {
+		std::string name;
+		std::string home;
+	};
+
 public:
 	enum class Mode {
 		Serve,
@@ -59,7 +71,10 @@ public:
 	};
 
 	/// Get everything ready: open the directories, read the certificates, and listen.
-	static apsio::Result<std::unique_ptr<Daemon>> make(Config const& config, Mode mode = Mode::Serve);
+	/// @param log Has to outlive the daemon.
+	static apsio::Result<std::unique_ptr<Daemon>> make(Config const& config, Log& log, Mode mode = Mode::Serve);
+
+	Daemon(PassKey, Config const& config, Log& log, User user, Solace::Optional<Solace::uint32> gatewayUid, Mode mode);
 
 	~Daemon() override;
 
@@ -70,14 +85,6 @@ public:
 	void run();
 
 private:
-	/// The account that runs the daemon.
-	struct User {
-		std::string name;
-		std::string home;
-	};
-
-	Daemon(Config const& config, User user, Mode mode);
-
 	apsio::Result<void> share(Share const& share);
 	apsio::Result<void> listen(Config const& config, Solace::DialString const& endpoint,
 							   Solace::Optional<int> inheritedSocket = Solace::none);
@@ -92,9 +99,11 @@ private:
 	void onSessionTerminated(std::shared_ptr<apsio::Session> session) override;
 	void onError(Solace::DialString endpoint, apsio::Error error) override;
 
-	User		_user;
-	std::string _keyFile;  //!< Private key, or empty
-	bool		_isGateway;
+	Log&							 _log;
+	User							 _user;
+	Solace::Optional<Solace::uint32> _gatewayUid;
+	std::string						 _keyFile;  //!< Private key, or empty
+	bool							 _isGateway;
 
 	// The order matters: the server is destroyed before what it uses, and the threads before what they work on
 	Solace::MemoryManager			_memory;

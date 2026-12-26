@@ -23,10 +23,11 @@
 
 #include <asio/post.hpp>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <exception>
-#include <iostream>
+#include <sstream>
 #include <utility>  // std::exchange
 
 #include <pwd.h>
@@ -51,6 +52,15 @@ toString(StringView view) {
 	return std::string{view.data(), view.size()};
 }
 
+/// Text of an error or an endpoint, for the log.
+template <typename T>
+std::string
+describe(T const& value) {
+	auto text = std::ostringstream{};
+	text << value;
+	return text.str();
+}
+
 /// Allow as many open files as an administrator permits: each file that a client uses takes one or two.
 void
 allowManyFiles() noexcept {
@@ -63,15 +73,15 @@ allowManyFiles() noexcept {
 
 /// Whoever can read the key can pretend to be this server.
 apsio::Result<void>
-checkKeyFile(std::string const& path) {
+checkKeyFile(std::string const& path, Log& log) {
 	struct stat status;
 	if (::stat(path.c_str(), &status) != 0) {
 		auto const error = errno;
-		std::cerr << "Can not use the key '" << path << "': " << std::generic_category().message(error) << '\n';
+		log.error("Can not use the key '{}': {}", path, std::generic_category().message(error));
 		return makeSystemError(error, "tls-key");
 	}
 	if (status.st_mode & S_IRWXO) {
-		std::cerr << "The key '" << path << "' is accessible to everybody: use chmod to protect it\n";
+		log.error("The key '{}' is accessible to everybody: use chmod to protect it", path);
 		return makeError(GenericError::PERM, "tls-key");
 	}
 
@@ -87,7 +97,7 @@ removeStaleSocket(StringView path) noexcept {
 		return;
 	}
 	address.sun_family = AF_UNIX;
-	std::copy(path.begin(), path.end(), address.sun_path);
+	std::ranges::copy(path, address.sun_path);
 	if (lstat(address.sun_path, &status) != 0 || !S_ISSOCK(status.st_mode)) {
 		return;
 	}
@@ -138,7 +148,7 @@ private:
 
 /// Find the account of the gateway, if the configuration has one.
 apsio::Result<Optional<uint32>>
-findGateway(Config const& config) {
+findGateway(Config const& config, Log& log) {
 	if (!config.acceptsGateway) {
 		return Ok(Optional<uint32>{});
 	}
@@ -146,7 +156,7 @@ findGateway(Config const& config) {
 	auto const		  name	  = toString(config.gatewayUser);
 	auto const* const account = getpwnam(name.c_str());	 // NOLINT(runtime/threadsafe_fn): no other thread does this
 	if (!account) {
-		std::cerr << "The gateway user '" << name << "' has no account here\n";
+		log.error("The gateway user '{}' has no account here", name);
 		return makeError(GenericError::PERM, "gateway-user");
 	}
 
@@ -156,14 +166,10 @@ findGateway(Config const& config) {
 
 /// The only rule: the user who runs the daemon is let in, if the endpoint's mechanism confirms who it is.
 apsio::Result<apsio::Auth::Policy>
-makePolicy(Config const& config, std::string const& userName, bool isLocal) {
+makePolicy(Config const& config, std::string const& userName, bool isLocal, Optional<uint32> gatewayUid) {
 	auto strategy = std::unique_ptr<apsio::Auth::Strategy>{};
 	if (isLocal) {
-		auto gateway = findGateway(config);
-		if (!gateway) {
-			return gateway.moveError();
-		}
-		strategy = std::make_unique<LocalPeers>(config.acceptsLocalUsers, gateway.moveResult());
+		strategy = std::make_unique<LocalPeers>(config.acceptsLocalUsers, mv(gatewayUid));
 	} else {
 		strategy = std::make_unique<apsio::Auth::CertificateUsers>();
 	}
@@ -211,25 +217,29 @@ start(std::optional<asio::thread_pool>& threads, uint16 count) {
 }  // anonymous namespace
 
 
-Daemon::Daemon(Config const& config, User user, Mode mode)
-	: _user{mv(user)}
+Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Optional<uint32> gatewayUid, Mode mode)
+	: _log{log}
+	, _user{mv(user)}
+	, _gatewayUid{mv(gatewayUid)}
 	, _keyFile{toString(config.tls.key)}
 	, _isGateway{config.isGateway()}
 	, _memory{MemoryManager::size_type{config.memoryMiB} * 1024 * 1024}
 	, _iocontext{1}
 	, _vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0555}}  // Nobody attaches as root, so nobody can change it
 	, _server{_iocontext, _vfs, _memory,
-			  apsio::Workers{start(_fileThreads, countThreads(config, mode, config.fileThreads, Config::DefaultFileThreads)),
-							 start(_sendThreads, countThreads(config, mode, config.sendThreads, 0))}}
+			  apsio::Workers{
+				  start(_fileThreads, countThreads(config, mode, config.fileThreads, Config::DefaultFileThreads)),
+				  start(_sendThreads, countThreads(config, mode, config.sendThreads, 0))},
+			  &log}
 	, _stopSignals{_iocontext}
 	, _reloadSignals{_iocontext} {
-	_hasFileThreads = _fileThreads.has_value();
+	_hasFileThreads.store(_fileThreads.has_value(), std::memory_order_release);
 }
 
 
 Daemon::~Daemon() {
 	terminate();
-	_hasFileThreads = false;
+	_hasFileThreads.store(false, std::memory_order_release);
 }
 
 
@@ -255,7 +265,7 @@ Daemon::closeLater(int descriptor) noexcept {
 	};
 
 	auto closing = Closing{descriptor};  // It is closed when this is destroyed, wherever that is
-	if (!_hasFileThreads) {
+	if (!_hasFileThreads.load(std::memory_order_acquire)) {
 		return;
 	}
 
@@ -266,27 +276,27 @@ Daemon::closeLater(int descriptor) noexcept {
 }
 
 
-
 apsio::Result<std::unique_ptr<Daemon>>
-Daemon::make(Config const& config, Mode mode) {
+Daemon::make(Config const& config, Log& log, Mode mode) {
 	if (geteuid() == 0) {
-		std::cerr << "Run it as the user whose files it serves, not as root\n";
+		log.error("Run it as the user whose files it serves, not as root");
 		return makeError(GenericError::PERM, "user");
 	}
 
 	auto const* const account = getpwuid(geteuid());  // NOLINT(runtime/threadsafe_fn): there are no threads yet
 	if (!account) {
-		std::cerr << "User " << geteuid() << " has no account here\n";
+		log.error("User {} has no account here", geteuid());
 		return makeError(GenericError::PERM, "user");
 	}
 
-	if (auto gateway = findGateway(config); !gateway) {
+	auto gateway = findGateway(config, log);
+	if (!gateway) {
 		return gateway.moveError();
 	}
 
 	allowManyFiles();
-	// Note, cant use std::make_unique<Daemon> because the constructor is private
-	auto daemon = std::unique_ptr<Daemon>{new Daemon{config, {account->pw_name, account->pw_dir}, mode}};
+	auto daemon = std::make_unique<Daemon>(PassKey{}, config, log, User{account->pw_name, account->pw_dir},
+										   gateway.moveResult(), mode);
 	for (auto const& share : config.shares) {
 		if (auto shared = daemon->share(share); !shared) {
 			return shared.moveError();
@@ -325,12 +335,13 @@ Daemon::share(Share const& share) {
 	}
 
 	auto shared =
-		kasofs::HostFS::make(StringView{directory.data(), directory.size()}, [this](int file) { closeLater(file); })
+		kasofs::HostFS::make(StringView{directory.data(), directory.size()},
+							 [this](int file) noexcept { closeLater(file); })
 			.then([this](std::unique_ptr<kasofs::HostFS>&& driver) { return _vfs.registerFilesystem(mv(driver)); })
 			.then([&](kasofs::VfsId id) { return _vfs.mount(_vfs.rootId(), share.name, id); })
 			.then([](kasofs::INode::Id) {});
 	if (!shared) {
-		std::cerr << "Can not share '" << directory << "': " << shared.getError() << '\n';
+		_log.error("Can not share '{}': {}", directory, describe(shared.getError()));
 	}
 
 	return shared;
@@ -341,7 +352,7 @@ apsio::Result<void>
 Daemon::listenOnSystemdSocket(Config const& config) {
 	auto const count = countInheritedSockets();
 	if (count != 1) {
-		std::cerr << "systemd has to pass one socket, not " << count << ": start the socket unit, not the service\n";
+		_log.error("systemd has to pass one socket, not {}: start the socket unit, not the service", count);
 		return makeError(GenericError::INVAL, "listen");
 	}
 
@@ -352,7 +363,7 @@ Daemon::listenOnSystemdSocket(Config const& config) {
 apsio::Result<void>
 Daemon::listen(Config const& config, DialString const& endpoint, Optional<int> inheritedSocket) {
 	auto const isLocal = endpoint.protocol == kProtocolUnix;
-	auto	   policy  = makePolicy(config, _user.name, isLocal);
+	auto	   policy  = makePolicy(config, _user.name, isLocal, _gatewayUid);
 	if (!policy) {
 		return policy.moveError();
 	}
@@ -361,20 +372,17 @@ Daemon::listen(Config const& config, DialString const& endpoint, Optional<int> i
 	settings.authPolicy		= policy.moveResult();
 	settings.maxConnections = config.maxClients;
 	settings.maxFids		= MaxFids;
+	settings.logsMessages	= config.logLevel == apsio::LogLevel::Debug;
 	settings.forwardTo		= toString(config.forwardTo);
 	if (isLocal) {
-		auto gateway = findGateway(config);
-		if (!gateway) {
-			return gateway.moveError();
-		}
-		settings.gatewayUid = gateway.moveResult();
+		settings.gatewayUid = _gatewayUid;
 	}
 	if (inheritedSocket) {
 		settings.inheritedSocket = mv(inheritedSocket);
 	} else if (isLocal) {
 		removeStaleSocket(endpoint.address);
 	} else {
-		if (auto checked = checkKeyFile(_keyFile); !checked) {
+		if (auto checked = checkKeyFile(_keyFile, _log); !checked) {
 			return checked;
 		}
 		settings.tls = toTlsConfig(config);
@@ -382,7 +390,7 @@ Daemon::listen(Config const& config, DialString const& endpoint, Optional<int> i
 
 	auto listener = _server.listen(endpoint, mv(settings), *this);
 	if (!listener) {
-		std::cerr << "Can not listen on '" << endpoint << "': " << listener.getError() << '\n';
+		_log.error("Can not listen on '{}': {}", describe(endpoint), describe(listener.getError()));
 		return listener.moveError();
 	}
 	_listeners.emplace_back(listener.moveResult());
@@ -397,7 +405,7 @@ Daemon::run() {
 	_stopSignals.add(SIGINT);
 	_stopSignals.async_wait([this](asio::error_code const& ec, int) {
 		if (!ec) {
-			std::clog << "Stopping" << std::endl;
+			_log.info("Stopping");
 			notifyServiceManager("STOPPING=1");
 			terminate();
 		}
@@ -406,9 +414,9 @@ Daemon::run() {
 	waitForReload();
 
 	if (_isGateway) {
-		std::clog << "Passing connections to the daemons of users" << std::endl;
+		_log.info("Passing connections to the daemons of users");
 	} else {
-		std::clog << "Serving the files of '" << _user.name << '\'' << std::endl;
+		_log.info("Serving the files of '{}'", _user.name);
 	}
 	notifyServiceManager("READY=1");
 	_iocontext.run();
@@ -428,16 +436,20 @@ Daemon::waitForReload() {
 
 void
 Daemon::reload() {
-	auto isReloaded = _keyFile.empty() || checkKeyFile(_keyFile);
+	auto isReloaded = _keyFile.empty() || checkKeyFile(_keyFile, _log);
 	if (isReloaded) {
 		for (auto const& listener : _listeners) {
-			isReloaded = listener->reloadCredentials() && isReloaded;
+			if (!listener->reloadCredentials()) {
+				isReloaded = false;
+			}
 		}
 	}
 
-	std::clog << (isReloaded ? "Certificates were read again. Other settings need a restart"
-							 : "Certificates were NOT read again: the old ones stay in use")
-			  << std::endl;
+	if (isReloaded) {
+		_log.info("Certificates were read again. Other settings need a restart");
+	} else {
+		_log.error("Certificates were NOT read again: the old ones stay in use");
+	}
 }
 
 
@@ -469,11 +481,15 @@ Daemon::onSessionAccepted(DialString, std::shared_ptr<apsio::Session> session) {
 void
 Daemon::onSessionTerminated(std::shared_ptr<apsio::Session> session) {
 	_sessions.erase(session);
-	std::clog << "Client disconnected. Clients now: " << _sessions.size() << std::endl;
+	_log.info("Client disconnected. Clients now: {}", _sessions.size());
 }
 
 
 void
 Daemon::onError(DialString endpoint, apsio::Error error) {
-	std::cerr << "Error on '" << endpoint << "': " << error << std::endl;
+	try {
+		_log.error("Error on '{}': {}", describe(endpoint), describe(error));
+	} catch (std::exception const&) {  // It may be about that there is no memory
+		_log.error("Error on an endpoint, and no memory to describe it");
+	}
 }

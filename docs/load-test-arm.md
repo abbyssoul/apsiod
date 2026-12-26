@@ -170,8 +170,8 @@ old files before it took 41 s, and is left out.
 | The same without a log, one run | not measured | 1.9 ms, 99.9% within 11 ms |
 
 What still waited in the new version was the **log of the server**, a file on the same card: without it, the thread
-never waited for the disk again. So a log on a slow disk can hold up everybody. This is not solved. How the journal of
-systemd does there was not tested.
+never waited for the disk again. So a log on a slow disk could hold up everybody. **Solved since:** a thread of its own writes the
+log, and lines are dropped if it can not keep up. This was tested with a log that nobody reads, and not on the Pi again.
 
 **On x86**, 1,000 clients, one run each, before closing was left to the threads: at 4,000 requests/s in total, half of
 the 64 KiB writes are done within 4.0 ms instead of 42, and those of 256 KiB within 7.5 instead of 14. Everything else
@@ -186,7 +186,6 @@ faster than all others of either version.
 
 ## What is left
 
-- The log on a slow disk, as above.
 - Lookups, listings and changes of attributes still run on the server's thread.
 - The runs on x86 were not repeated after closing was left to the threads. Those on the Pi were.
 - 50,000 and 100,000 clients on the Pi were not repeated. By the new count, 50,000 active ones need `memory-mib: 4300`.

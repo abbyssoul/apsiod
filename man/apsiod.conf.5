@@ -194,6 +194,28 @@ small requests do not wait for it.
 It is of use on a network faster than about 10 Gb/s, or with many clients.
 More threads than processors are of no use.
 They are of no use for Unix sockets, where nothing is encrypted.
+.SH LOG
+.TP
+.BR log-level: " error | warning | info | debug"
+Which lines to write to the standard error, by default
+.BR info .
+.B error
+is for what an administrator has to look at,
+.B warning
+adds clients who were refused or made mistakes,
+.B info
+who comes and goes, and
+.B debug
+every message of every client, which is slow and only for finding mistakes.
+.PP
+Clients never wait for the log.
+If it is not read in time, as on a slow disk, up to 1024 lines wait for it.
+Those that come then are lost, and a line tells how many.
+.PP
+In the journal of systemd each line has its priority, so
+.B "journalctl \-p warning"
+leaves out the rest.
+Anywhere else it begins with the time and its level.
 .SH EXAMPLE
 .EX
 listen: tls:[::]:5640

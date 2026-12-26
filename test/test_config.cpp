@@ -87,7 +87,8 @@ TEST(TestConfig, readsAllSettings) {
 											  "max-clients: 7\n"
 											  "memory-mib: 512\n"
 											  "file-threads: 3\n"
-											  "send-threads: 5\n";
+											  "send-threads: 5\n"
+											  "log-level: debug\n";
 	auto const result = parseConfig(view(text));
 	ASSERT_TRUE(result.isOk()) << result.getError();
 
@@ -115,6 +116,7 @@ TEST(TestConfig, readsAllSettings) {
 	EXPECT_EQ(512U, config.memoryMiB);
 	EXPECT_EQ(3U, *config.fileThreads);
 	EXPECT_EQ(5U, *config.sendThreads);
+	EXPECT_EQ(apsio::LogLevel::Debug, config.logLevel);
 }
 
 
@@ -126,6 +128,7 @@ TEST(TestConfig, hasDefaultsForLimitsOnly) {
 	EXPECT_EQ(256U, (*result).memoryMiB);
 	EXPECT_TRUE((*result).fileThreads.isNone());
 	EXPECT_TRUE((*result).sendThreads.isNone());
+	EXPECT_EQ(apsio::LogLevel::Info, (*result).logLevel);
 	EXPECT_FALSE((*result).acceptsCertificates);
 }
 
@@ -362,6 +365,18 @@ TEST(TestConfig, numbersAreChecked) {
 		for (auto const* value : {"0", "256"}) {
 			EXPECT_EQ("none", problemOf(std::string{kLocal} + key + ": " + value + "\n")) << value;
 		}
+	}
+}
+
+
+TEST(TestConfig, logLevelIsChecked) {
+	for (auto const* value : {"error", "warning", "info", "debug"}) {
+		EXPECT_EQ("none", problemOf(std::string{kLocal} + "log-level: " + value + "\n")) << value;
+	}
+	for (auto const* value : {"Info", "all", "3"}) {
+		EXPECT_EQ("line 4: 'log-level': it has to be error, warning, info or debug",
+				  problemOf(std::string{kLocal} + "log-level: " + value + "\n"))
+			<< value;
 	}
 }
 

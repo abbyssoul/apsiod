@@ -249,7 +249,7 @@ class DaemonTestCase(unittest.TestCase):
         self.assertEqual(code, started.returncode, started)
         self.assertIn(reason, started.stderr)
 
-    def start(self, settings, name="apsiod.conf", inherited=None):
+    def start(self, settings, name="apsiod.conf", inherited=None, stderr=None, environment=None):
         """Start it, and wait until it says that it is ready. It can inherit a socket, as from systemd."""
         settings = dict(settings)
         if settings["listen"].endswith(":0"):  # The daemon does not tell which port it got
@@ -271,7 +271,8 @@ class DaemonTestCase(unittest.TestCase):
         command = [DAEMON, "--config", self.configure(settings, name)]
         if inherited:
             command = ["sh", "-c", f'LISTEN_PID=$$ LISTEN_FDS=1 exec "$@" 3<&{inherited.fileno()}', "sh", *command]
-        daemon = subprocess.Popen(command, stdout=log, stderr=log, env={**os.environ, "NOTIFY_SOCKET": notify},
+        daemon = subprocess.Popen(command, stdout=log, stderr=stderr or log,
+                                  env={**os.environ, "NOTIFY_SOCKET": notify, **(environment or {})},
                                   pass_fds=[inherited.fileno()] if inherited else [], **as_user())
         daemon.log = log
         self.addCleanup(self.kill, daemon)
@@ -566,11 +567,11 @@ class ServeTest(DaemonTestCase):
         return len(os.listdir(f"/proc/{daemon.pid}/task"))
 
     def test_threads(self):
-        """The settings decide how many there are, besides the one that serves."""
+        """The settings decide how many there are, besides the one that serves and that of the log."""
         for changes, count in (({}, 16), ({"file_threads": 0}, 0), ({"file_threads": 2, "send_threads": 3}, 5)):
             with self.subTest(changes):
                 daemon = self.start(self.local_settings(**changes), f"threads-{count}")
-                self.assertEqual(1 + count, self.count_threads(daemon))
+                self.assertEqual(2 + count, self.count_threads(daemon))
                 with self.connect_unix() as client:
                     client.attach("home")
                 self.stop(daemon)
@@ -765,6 +766,100 @@ class CopyingGatewayTest(GatewayTest):
 
     def gateway_settings(self, **changes):
         return super().gateway_settings(tls_kernel="no", **changes)
+
+
+class LogTest(DaemonTestCase):
+    """What a daemon does whose log somebody reads, or not."""
+
+    def setUp(self):
+        super().setUp()
+        self.reader, self.writer = socket.socketpair()  # journald has the other end of such a socket
+        self.addCleanup(self.reader.close)
+        self.addCleanup(self.writer.close)
+        self.writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        self.reader.settimeout(DEADLINE)
+
+    def start_logging(self, environment=None, **changes):
+        daemon = self.start(self.local_settings(max_clients="1000", **changes), stderr=self.writer,
+                            environment=environment)
+        self.writer.close()  # Now only the daemon has it
+        return daemon
+
+    def read_until(self, text):
+        log = b""
+        while text not in log:
+            part = self.reader.recv(65536)
+            self.assertTrue(part, f"The log ended without {text}: {log[-1000:]}")
+            log += part
+        return log.decode()
+
+    def make_noise(self):
+        """Log more than fits into the queue."""
+        for _ in range(1000):
+            with self.connect_unix() as client:
+                client.attach("home")
+
+    def test_clients_are_served_if_nobody_reads_the_log(self):
+        daemon = self.start_logging()
+        with self.connect_unix() as client:
+            client.attach("home")
+            self.make_noise()
+            self.assertIn("hello", client.list())
+
+            log = self.read_until(b"lines are missing here")
+            self.assertRegex(log, r"warning: \d+ lines are missing here")
+            self.assertIn("Serving the files of", log)  # What came first is there
+            self.connect_unix().connection.close()
+            self.read_until(b"Local connection from")  # It goes on
+        daemon.send_signal(signal.SIGTERM)
+        self.read_until(b"Stopping\n")
+        self.assertEqual(0, daemon.wait(DEADLINE))
+
+    def test_stops_if_nobody_reads_the_log(self):
+        daemon = self.start_logging()
+        self.make_noise()
+        begin = time.monotonic()
+        daemon.send_signal(signal.SIGTERM)
+        self.assertEqual(0, daemon.wait(DEADLINE))
+        self.assertLess(time.monotonic() - begin, 5)
+
+    def test_goes_on_without_a_reader(self):
+        daemon = self.start_logging()
+        self.reader.close()
+        for _ in range(3):
+            with self.connect_unix() as client:
+                client.attach("home")
+                self.assertIn("hello", client.list())
+        daemon.send_signal(signal.SIGTERM)
+        self.assertEqual(0, daemon.wait(DEADLINE))
+
+    def test_journal_gets_priorities(self):
+        status = os.fstat(self.writer.fileno())
+        self.start_logging({"JOURNAL_STREAM": f"{status.st_dev}:{status.st_ino}"})
+        with self.connect_unix() as client, self.assertRaises(RemoteError):
+            client.attach("home", "nobody")
+        log = self.read_until(b"Attach denied")
+        self.assertRegex(log, r"(?m)^<6>Serving the files of")
+        self.assertRegex(log, r"(?m)^<4>Attach denied")
+
+    def test_other_readers_get_the_time(self):
+        self.start_logging({"JOURNAL_STREAM": "1:2"})  # It is that of a parent, and this one goes elsewhere
+        self.assertRegex(self.read_until(b"Serving"), r"(?m)^\d{4}-\d\d-\d\d [\d:.]+ info: Serving")
+
+    def test_level(self):
+        daemon = self.start(self.local_settings(log_level="warning"))
+        with self.connect_unix() as client:
+            client.attach("home")
+            with self.assertRaises(RemoteError):
+                self.connect_unix().attach("home", "nobody")
+        self.wait_for_log(daemon, "Attach denied")
+        self.assertNotIn("info", self.log_of(daemon))
+        self.stop(daemon)
+
+        daemon = self.start(self.local_settings(log_level="debug"), "second")
+        with self.connect_unix() as client:
+            client.attach("home")
+        self.wait_for_log(daemon, "TAttach")
 
 
 class AddressTest(DaemonTestCase):

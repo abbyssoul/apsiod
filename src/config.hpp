@@ -22,6 +22,8 @@
 #ifndef APSIOD_CONFIG_HPP
 #define APSIOD_CONFIG_HPP
 
+#include <apsio/log.hpp>
+
 #include <solace/dialstring.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/optional.hpp>
@@ -83,6 +85,8 @@ struct Config {
 
 	Solace::Optional<Solace::uint16> fileThreads;  //!< "file-threads": DefaultFileThreads if it is not given
 	Solace::Optional<Solace::uint16> sendThreads;  //!< "send-threads": none if it is not given
+
+	apsio::LogLevel logLevel{apsio::LogLevel::Info};
 
 	bool isGateway() const noexcept { return !forwardTo.empty(); }
 };

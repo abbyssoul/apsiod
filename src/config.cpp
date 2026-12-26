@@ -15,11 +15,15 @@
  */
 #include "config.hpp"
 
+#include <apsio/server.hpp>
 #include <kvic/kvic.hpp>
 
 #include <solace/output_utils.hpp>
 
 #include <algorithm>
+#include <charconv>
+#include <concepts>
+#include <limits>
 #include <ostream>
 
 using namespace Solace;
@@ -27,8 +31,6 @@ using namespace apsiod;
 
 
 namespace {
-
-constexpr auto kProtocolTLS = atom("tls");
 
 constexpr StringLiteral Comment{"#"};
 
@@ -58,12 +60,26 @@ constexpr TextSetting TlsSettings[] = {
 };
 
 
+/// Name of a level of the log.
+struct LevelName {
+	StringLiteral	name;
+	apsio::LogLevel level;
+};
+
+constexpr LevelName LogLevels[] = {
+	{"error", apsio::LogLevel::Failure},
+	{"warning", apsio::LogLevel::Warning},
+	{"info", apsio::LogLevel::Info},
+	{"debug", apsio::LogLevel::Debug},
+};
+
+
 uint32
-lineOf(StringView text, char const* position) noexcept {
-	return 1 + static_cast<uint32>(std::count(text.begin(), position, '\n'));
+countLines(char const* from, char const* to) noexcept {
+	return static_cast<uint32>(std::ranges::count(from, to, '\n'));
 }
 
-bool
+constexpr bool
 isBlank(char c) noexcept {
 	return c == ' ' || c == '\t';
 }
@@ -74,7 +90,7 @@ findEmptyKey(StringView text) noexcept {
 	auto isLineStart = true;
 	for (auto const& c : text) {
 		if (isLineStart && c == ':') {
-			return lineOf(text, &c);
+			return 1 + countLines(text.begin(), &c);
 		}
 		isLineStart = c == '\n' || (isLineStart && (isBlank(c) || c == '\r'));
 	}
@@ -83,26 +99,26 @@ findEmptyKey(StringView text) noexcept {
 }
 
 /// Whether a value was cut by a comment that begins in the middle of a word, such as in "/srv/a#b".
-bool
+constexpr bool
 isCutShort(StringView text, StringView value) noexcept {
 	auto const end = value.data() + value.size();
 
 	return !value.empty() && end != text.data() + text.size() && *end == Comment[0];
 }
 
-bool
+constexpr bool
 isAbsolutePath(StringView path) noexcept {
 	return path.startsWith('/');
 }
 
 /// Whether a path is that of a home directory, or in it.
-bool
+constexpr bool
 isInHome(StringView path) noexcept {
 	return path.equals("~") || path.startsWith("~/");
 }
 
 /// Whether a name can be that of a file in the root directory.
-bool
+constexpr bool
 isFileName(StringView name) noexcept {
 	return !name.empty() && !name.contains('/') && !name.equals(".") && !name.equals("..");
 }
@@ -133,16 +149,19 @@ struct Reader {
 			return {};
 		}
 		if (key.equals("max-clients")) {
-			return readNumber(key, uint16{1}, std::numeric_limits<uint16>::max(), config.maxClients);
+			return readNumber(value, uint16{1}, std::numeric_limits<uint16>::max(), config.maxClients);
 		}
 		if (key.equals("memory-mib")) {
-			return readNumber(key, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
+			return readNumber(value, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
 		}
 		if (key.equals("file-threads")) {
-			return readNumber(key, uint16{0}, MaxThreads, config.fileThreads);
+			return readNumber(value, uint16{0}, MaxThreads, config.fileThreads);
 		}
 		if (key.equals("send-threads")) {
-			return readNumber(key, uint16{0}, MaxThreads, config.sendThreads);
+			return readNumber(value, uint16{0}, MaxThreads, config.sendThreads);
+		}
+		if (key.equals("log-level")) {
+			return readLevel(value);
 		}
 		if (key.equals("tls-kernel")) {
 			auto const isYes = value.equals("yes");
@@ -184,7 +203,7 @@ struct Reader {
 		if (protocol == kProtocolTCP) {
 			return "tcp has no encryption: use tls";
 		}
-		if (protocol == kProtocolTLS) {
+		if (protocol == apsio::kProtocolTLS) {
 			if ((*endpoint).service.empty()) {
 				return "the port is missing";
 			}
@@ -233,24 +252,36 @@ struct Reader {
 		return problem;
 	}
 
+	StringLiteral readLevel(StringView value) noexcept {
+		for (auto const& level : LogLevels) {
+			if (value.equals(level.name)) {
+				config.logLevel = level.level;
+				return {};
+			}
+		}
+
+		return "it has to be error, warning, info or debug";
+	}
+
 	/// @param dest A number, or an optional one.
-	template <typename T, typename Dest>
-	StringLiteral readNumber(StringView key, T min, T max, Dest& dest) const noexcept {
-		auto const number = source.getAs<T>(key);
-		if (!number || *number < min || *number > max) {
+	template <std::unsigned_integral T, typename Dest>
+	static StringLiteral readNumber(StringView value, T min, T max, Dest& dest) noexcept {
+		T number = 0;
+		auto const* const end = value.data() + value.size();
+		auto const [ptr, ec] = std::from_chars(value.data(), end, number);
+		if (ec != std::errc{} || ptr != end || number < min || number > max) {
 			return "it is not a number in the valid range";
 		}
-		dest = *number;
+		dest = number;
 
 		return {};
 	}
 
-	kvic::Config source;
-	Config		 config{};
+	Config config{};
 };
 
 
-bool
+constexpr bool
 canRepeat(StringView key) noexcept {
 	return key.equals("listen") || key.equals("share");
 }
@@ -260,19 +291,19 @@ canRepeat(StringView key) noexcept {
 Optional<Problem>
 findMismatch(TlsFiles const& tls) noexcept {
 	if (tls.certificate.empty()) {
-		return Problem{0, "tls-certificate", "a tls endpoint needs it"};
+		return Problem{.key = "tls-certificate", .reason = "a tls endpoint needs it"};
 	}
 	if (tls.key.empty()) {
-		return Problem{0, "tls-key", "a tls endpoint needs it"};
+		return Problem{.key = "tls-key", .reason = "a tls endpoint needs it"};
 	}
 	if (tls.userAuthorities.empty() && tls.pinnedKeys.empty()) {
-		return Problem{0, "tls-user-ca", "a tls endpoint needs it, or tls-pinned-keys"};
+		return Problem{.key = "tls-user-ca", .reason = "a tls endpoint needs it, or tls-pinned-keys"};
 	}
 	if (tls.userAuthorities.empty() != tls.userDomain.empty()) {
-		return Problem{0, "tls-user-domain", "it and tls-user-ca need each other"};
+		return Problem{.key = "tls-user-domain", .reason = "it and tls-user-ca need each other"};
 	}
 	if (tls.userAuthorities.empty() && !tls.revoked.empty()) {
-		return Problem{0, "tls-revoked", "it has no effect without tls-user-ca"};
+		return Problem{.key = "tls-revoked", .reason = "it has no effect without tls-user-ca"};
 	}
 
 	return none;
@@ -285,50 +316,52 @@ findMismatch(Config const& config) noexcept {
 	auto hasTls	 = false;
 	auto hasUnix = config.usesSystemdSocket;
 	for (auto const& endpoint : config.endpoints) {
-		(endpoint.protocol == kProtocolTLS ? hasTls : hasUnix) = true;
+		(endpoint.protocol == apsio::kProtocolTLS ? hasTls : hasUnix) = true;
 	}
 
 	if (!hasTls && !hasUnix) {
-		return Problem{0, "listen", "it is missing: there is no default"};
+		return Problem{.key = "listen", .reason = "it is missing: there is no default"};
 	}
 	if (config.isGateway() && !config.shares.empty()) {
-		return Problem{0, "forward", "it can not be used with 'share': the daemons of the users have those"};
+		return Problem{.key = "forward", .reason = "it can not be used with 'share': the daemons of the users have those"};
 	}
 	if (config.isGateway() && hasUnix) {
-		return Problem{0, "forward", "it can only be used with tls endpoints"};
+		return Problem{.key = "forward", .reason = "it can only be used with tls endpoints"};
 	}
 	if (!config.isGateway() && config.shares.empty()) {
-		return Problem{0, "share", "it is missing: there is nothing to serve"};
+		return Problem{.key = "share", .reason = "it is missing: there is nothing to serve"};
 	}
 
 	if (config.isGateway() && config.fileThreads) {
-		return Problem{0, "file-threads", "it has no effect with 'forward': set it for the daemons of the users"};
+		return Problem{.key = "file-threads",
+					   .reason = "it has no effect with 'forward': set it for the daemons of the users"};
 	}
 	if (config.isGateway() && config.sendThreads) {
-		return Problem{0, "send-threads", "it has no effect with 'forward': set it for the daemons of the users"};
+		return Problem{.key = "send-threads",
+					   .reason = "it has no effect with 'forward': set it for the daemons of the users"};
 	}
 
 	auto const acceptsUnix = config.acceptsLocalUsers || config.acceptsGateway;
 	if (!config.acceptsCertificates && !acceptsUnix) {
-		return Problem{0, "auth", "it is missing: there is no default"};
+		return Problem{.key = "auth", .reason = "it is missing: there is no default"};
 	}
 	if (hasTls != config.acceptsCertificates) {
-		return Problem{0, "auth",
-					   hasTls ? StringLiteral{"a tls endpoint needs 'certificate'"}
-							  : StringLiteral{"'certificate' needs a tls endpoint"}};
+		return Problem{.key = "auth",
+					   .reason = hasTls ? StringLiteral{"a tls endpoint needs 'certificate'"}
+										: StringLiteral{"'certificate' needs a tls endpoint"}};
 	}
 	if (hasUnix != acceptsUnix) {
-		return Problem{0, "auth",
-					   hasUnix ? StringLiteral{"a unix or systemd endpoint needs 'local' or 'gateway'"}
-							   : StringLiteral{"'local' and 'gateway' need a unix or systemd endpoint"}};
+		return Problem{.key = "auth",
+					   .reason = hasUnix ? StringLiteral{"a unix or systemd endpoint needs 'local' or 'gateway'"}
+										 : StringLiteral{"'local' and 'gateway' need a unix or systemd endpoint"}};
 	}
 	if (config.acceptsGateway == config.gatewayUser.empty()) {
-		return Problem{0, "gateway-user", "it and 'auth: gateway' need each other"};
+		return Problem{.key = "gateway-user", .reason = "it and 'auth: gateway' need each other"};
 	}
 
 	if (hasTls && !hasUnix && config.usesKernelTls && !*config.usesKernelTls && config.sendThreads
 		&& *config.sendThreads > 0) {
-		return Problem{0, "send-threads", "it has no effect with 'tls-kernel: no'"};
+		return Problem{.key = "send-threads", .reason = "it has no effect with 'tls-kernel: no'"};
 	}
 
 	if (hasTls) {
@@ -336,11 +369,11 @@ findMismatch(Config const& config) noexcept {
 	}
 	for (auto const& setting : TlsSettings) {
 		if (!(config.tls.*setting.member).empty()) {
-			return Problem{0, setting.key, "it has no effect without a tls endpoint"};
+			return Problem{.key = setting.key, .reason = "it has no effect without a tls endpoint"};
 		}
 	}
 	if (config.usesKernelTls) {
-		return Problem{0, "tls-kernel", "it has no effect without a tls endpoint"};
+		return Problem{.key = "tls-kernel", .reason = "it has no effect without a tls endpoint"};
 	}
 
 	return none;
@@ -377,10 +410,13 @@ apsiod::parseConfig(StringView text) noexcept {
 		return Problem{position ? (*position).recordIndex + 1 : 0, {}, "it has to be <name>: <value>"};
 	}
 
-	auto reader = Reader{*parsed, {}};
+	auto		reader = Reader{};
+	auto const* cursor = text.begin();
+	auto		line   = uint32{1};
 	for (auto entry = (*parsed).begin(); entry != (*parsed).end(); ++entry) {
 		auto const [key, value] = *entry;
-		auto const line			= lineOf(text, key.data());
+		line += countLines(cursor, key.data());
+		cursor = key.data();
 		if (value.empty()) {
 			return Problem{line, key, "it has no value"};
 		}
@@ -389,7 +425,7 @@ apsiod::parseConfig(StringView text) noexcept {
 		}
 
 		if (!canRepeat(key)) {
-			for (auto earlier = (*parsed).begin(); (*earlier).key.data() != key.data(); ++earlier) {
+			for (auto earlier = (*parsed).begin(); earlier != entry; ++earlier) {
 				if ((*earlier).key.equals(key)) {
 					return Problem{line, key, "it is given twice"};
 				}
