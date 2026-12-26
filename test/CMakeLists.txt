@@ -3,6 +3,7 @@ set(TEST_SOURCE_FILES
         ci/teamcity_gtest.cpp
         main_gtest.cpp
         test_config.cpp
+        test_memoryGuard.cpp
         test_metrics.cpp
         test_telemetry.cpp
     )

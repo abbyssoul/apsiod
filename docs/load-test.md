@@ -163,7 +163,8 @@ What the server does now:
 - **Large answers take turns:** 64 connections send at a time. Waiting answers are in the memory of apsiod, not in sockets:
   1,000 clients that read 1 MiB take about 1 GiB there, within `memory-mib`.
 - **`memory-mib` counts what a client takes**, also for TLS. Clients that do not fit are refused.
-- **`memory-mib: 6144` is no longer enough for 100,000 clients.** Take 8192.
+- **`memory-mib: 6144` is no longer enough for 100,000 clients.** Take 8192. If all of them can write at once,
+  [the computer needs far more](load-test-monitoring.md#6-100000-clients-that-write-at-once-need-too-much-memory).
 
 Still open:
 

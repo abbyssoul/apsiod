@@ -86,6 +86,7 @@ TEST(TestConfig, readsAllSettings) {
 											  "tls-pinned-keys: /etc/pins\n"
 											  "max-clients: 7\n"
 											  "memory-mib: 512\n"
+											  "reserve-mib: 300\n"
 											  "file-threads: 3\n"
 											  "send-threads: 5\n"
 											  "log-level: debug\n";
@@ -114,6 +115,7 @@ TEST(TestConfig, readsAllSettings) {
 	EXPECT_EQ("/etc/pins", config.tls.pinnedKeys);
 	EXPECT_EQ(7U, config.maxClients);
 	EXPECT_EQ(512U, config.memoryMiB);
+	EXPECT_EQ(300U, *config.reserveMiB);
 	EXPECT_EQ(3U, *config.fileThreads);
 	EXPECT_EQ(5U, *config.sendThreads);
 	EXPECT_EQ(apsio::LogLevel::Debug, config.logLevel);
@@ -126,6 +128,7 @@ TEST(TestConfig, hasDefaultsForLimitsOnly) {
 
 	EXPECT_EQ(32U, (*result).maxClients);
 	EXPECT_EQ(256U, (*result).memoryMiB);
+	EXPECT_TRUE((*result).reserveMiB.isNone());
 	EXPECT_TRUE((*result).fileThreads.isNone());
 	EXPECT_TRUE((*result).sendThreads.isNone());
 	EXPECT_EQ(apsio::LogLevel::Info, (*result).logLevel);
@@ -355,6 +358,9 @@ TEST(TestConfig, numbersAreChecked) {
 	}
 	EXPECT_EQ("none", problemOf(std::string{kLocal} + "max-clients: 65535\nmemory-mib: 1048576\n"));
 	EXPECT_EQ("none", problemOf(std::string{kLocal} + "max-clients: 1\nmemory-mib: 16\n"));
+	EXPECT_EQ("none", problemOf(std::string{kLocal} + "reserve-mib: 0\n"));
+	EXPECT_EQ("line 4: 'reserve-mib': it is not a number in the valid range",
+			  problemOf(std::string{kLocal} + "reserve-mib: -1\n"));
 
 	for (auto const* key : {"file-threads", "send-threads"}) {
 		for (auto const* value : {"-1", "257", "many"}) {

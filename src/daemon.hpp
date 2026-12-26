@@ -24,6 +24,7 @@
 
 #include "config.hpp"
 #include "log.hpp"
+#include "memoryGuard.hpp"
 #include "metrics.hpp"
 #include "telemetry.hpp"
 
@@ -34,9 +35,13 @@
 
 #include <asio/io_context.hpp>
 #include <asio/signal_set.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/thread_pool.hpp>
 
 #include <atomic>
+#include <array>
+#include <chrono>
+#include <cstddef>  // std::byte
 #include <memory>
 #include <optional>
 #include <string>
@@ -96,6 +101,10 @@ private:
 	void				terminate();
 	void				closeLater(int descriptor) noexcept;
 
+	/// Look how much memory the system has left, close clients if it is too little, and look again later.
+	void guardMemory() noexcept;
+	void guardMemoryAfter(std::chrono::milliseconds delay) noexcept;
+
 	// apsio::Observer interface
 	void onSessionAccepted(Solace::DialString endpoint, std::shared_ptr<apsio::Session> session) override;
 	void onSessionTerminated(std::shared_ptr<apsio::Session> session) override;
@@ -119,6 +128,15 @@ private:
 	std::optional<asio::thread_pool> _sendThreads;  //!< They send and encrypt what is large
 	apsio::Server					_server;
 	std::optional<Telemetry>		_telemetry;
+
+	SystemMemory								 _systemMemory;
+	MemoryGuard									 _guard;
+	asio::steady_timer							 _guardTimer;
+	alignas(std::max_align_t) std::array<std::byte, 256> _guardStorage{};  //!< For its handler
+	bool										 _isShortOfMemory{false};
+	size_t										 _closedClients{0};	 //!< Since that was logged
+	std::chrono::steady_clock::time_point		 _loggedClosedAt{};
+
 	asio::signal_set				_stopSignals;
 	asio::signal_set				_reloadSignals;
 

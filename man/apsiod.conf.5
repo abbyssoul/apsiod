@@ -174,9 +174,26 @@ default is enough for about 3000 of them.
 Each further request that it has in progress takes up to 16 KiB, and it keeps
 that.
 Clients can take up to seven eighths of the limit, then new ones are refused.
-Open files, and data that the kernel has not sent yet, are not counted.
+Open files, and data that the kernel has not sent yet, or that has not arrived
+whole, are not counted.
+With very many clients that write at the same time, that can be several GiB.
 A larger message, of up to 1 MiB, takes its size only until it is dealt with.
 Without memory for one, clients wait for each other, which is slower.
+.TP
+.BI reserve-mib: " number"
+Memory of the computer that has to be left, from 0 to 1048576 MiB.
+By default it is a tenth of all, but from 128 to 2048 MiB.
+The kernel needs memory for each client too, which
+.B memory-mib
+does not limit.
+If less than one and a half times this number is left, new clients are refused.
+If less than this is left, the connections of the newest clients are closed, until
+there is enough or only 64 clients remain.
+Otherwise Linux would end the daemon, and so close all of them.
+If the service has a limit of its own, such as
+.BR MemoryMax ,
+what is left of that counts too.
+With 0, nobody looks.
 .SH THREADS
 One thread serves all clients, and leaves to others what would hold it up.
 A gateway has no use for them, so there these settings are refused.

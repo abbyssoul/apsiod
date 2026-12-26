@@ -155,6 +155,9 @@ struct Reader {
 		if (key.equals("memory-mib")) {
 			return readNumber(value, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
 		}
+		if (key.equals("reserve-mib")) {
+			return readNumber(value, uint32{0}, MaxMemoryMiB, config.reserveMiB);
+		}
 		if (key.equals("file-threads")) {
 			return readNumber(value, uint16{0}, MaxThreads, config.fileThreads);
 		}

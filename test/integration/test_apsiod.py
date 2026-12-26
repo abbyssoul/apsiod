@@ -518,6 +518,31 @@ class ServeTest(DaemonTestCase):
         with self.connect_unix() as client:
             client.attach("home")
 
+    def test_newest_clients_go_without_memory(self):
+        """No computer has as much memory left as is asked for here, so there always is too little."""
+        daemon = self.start(self.local_settings(max_clients=200, reserve_mib=1048576))
+        with self.connect_unix() as first:
+            first.attach("home")
+            others = []
+            for _ in range(99):
+                try:
+                    others.append(self.connect_unix())
+                except OSError:  # Closed already
+                    pass
+            self.wait_for_log(daemon, "64 clients are")
+            self.wait_for_log(daemon, "accepting clients again")  # So few are not the reason
+            time.sleep(0.3)
+            first.walk(1, "hello")
+            first.open(1)
+            self.assertEqual(b"Hello\n", first.read(1))
+            for other in others:  # With more than 64 clients, the late one could be closed again
+                other.__exit__(None, None, None)
+            self.wait_for_log(daemon, "Clients now: 1\n")
+            with self.connect_unix() as late:
+                self.use(late)
+            self.assertIn("no more clients than", self.log_of(daemon))
+        self.stop(daemon)
+
     def test_reload(self):
         revoked = self.path("revoked")
         CERTIFICATES.revocation_list(revoked)

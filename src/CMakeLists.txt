@@ -3,6 +3,7 @@ add_library(${PROJECT_NAME}_core STATIC
         config.cpp
         daemon.cpp
         log.cpp
+        memoryGuard.cpp
         metrics.cpp
         serviceManager.cpp
         telemetry.cpp

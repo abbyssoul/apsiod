@@ -22,12 +22,15 @@
 #include <solace/posixErrorDomain.hpp>
 
 #include <asio/ip/host_name.hpp>
+#include <asio/bind_allocator.hpp>
 #include <asio/post.hpp>
 
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <exception>
+#include <new>  // std::bad_alloc
+#include <span>
 #include <sstream>
 #include <utility>  // std::exchange
 
@@ -211,6 +214,36 @@ countThreads(Config const& config, Daemon::Mode mode, Optional<uint16> const& wa
 	return wanted ? *wanted : byDefault;
 }
 
+/// Gives out memory that is reserved for one handler at a time, so that to wait for a timer does not need any.
+template <typename T>
+struct ReservedFor {
+	using value_type = T;
+
+	explicit ReservedFor(std::span<std::byte> memory) noexcept
+		: storage{memory} {}
+	template <typename U>
+	ReservedFor(ReservedFor<U> const& other) noexcept  // NOLINT(runtime/explicit): allocators have to convert
+		: storage{other.storage} {}
+
+	T* allocate(size_t count) {
+		if (count * sizeof(T) > storage.size()) {
+			throw std::bad_alloc{};
+		}
+		return reinterpret_cast<T*>(storage.data());
+	}
+	void deallocate(T*, size_t) noexcept {}
+
+	template <typename U>
+	bool operator== (ReservedFor<U> const& other) const noexcept { return storage.data() == other.storage.data(); }
+
+	std::span<std::byte> storage;
+};
+
+uint64
+reserveOf(Config const& config, uint64 total) noexcept {
+	return config.reserveMiB ? uint64{*config.reserveMiB} * 1024 * 1024 : MemoryGuard::defaultReserve(total);
+}
+
 /// Start threads. @return Where they take their work from, or nothing if there are none.
 asio::any_io_executor
 start(std::optional<asio::thread_pool>& threads, uint16 count) {
@@ -241,6 +274,8 @@ Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Optional<uint
 				  start(_fileThreads, countThreads(config, mode, config.fileThreads, Config::DefaultFileThreads)),
 				  start(_sendThreads, countThreads(config, mode, config.sendThreads, 0))},
 			  &log, _metrics.get()}
+	, _guard{reserveOf(config, _systemMemory.total())}
+	, _guardTimer{_iocontext}
 	, _stopSignals{_iocontext}
 	, _reloadSignals{_iocontext} {
 	_hasFileThreads.store(_fileThreads.has_value(), std::memory_order_release);
@@ -433,12 +468,72 @@ Daemon::run() {
 						   *_metrics, _log, _iocontext, [this]() noexcept { _metrics->update(_server.takeStats()); });
 		_log.info("Sending metrics to {}", (*_collector).name());
 	}
+	if (_guard.reserve() > 0) {
+		if (!_systemMemory.available()) {
+			_log.warning("Can not see how much memory is left. If it runs out, this can be ended with all clients");
+		}
+		guardMemory();
+	}
 	notifyServiceManager("READY=1");
 	_iocontext.run();
 
 	if (_telemetry) {  // It sends the numbers once more
 		_metrics->update(_server.takeStats());
 		_telemetry.reset();
+	}
+}
+
+
+void
+Daemon::guardMemory() noexcept {
+	auto const available = _systemMemory.available();
+	if (!available) {
+		return;
+	}
+
+	auto const decision = _guard.decide(*available, _sessions.size());
+	auto const leftMiB	= *available / (1024 * 1024);
+	if (decision.refusesClients != _isShortOfMemory) {
+		_isShortOfMemory = decision.refusesClients;
+		_server.refuseClients(_isShortOfMemory);
+		if (_isShortOfMemory) {
+			_log.warning("The system has only {} MiB of memory left: no more clients than {} for now", leftMiB,
+						 _sessions.size());
+		} else {
+			_log.info("The system has {} MiB of memory left: accepting clients again", leftMiB);
+		}
+	}
+
+	if (decision.clientsToClose > 0 && !_listeners.empty()) {
+		auto const ofEach = (decision.clientsToClose + _listeners.size() - 1) / _listeners.size();
+		for (auto const& listener : _listeners) {
+			_closedClients += listener->shedClients(ofEach);
+		}
+	}
+	auto const now = std::chrono::steady_clock::now();
+	if (_closedClients > 0 && now - _loggedClosedAt >= std::chrono::seconds{1}) {
+		_log.warning("Closed the connections of {} clients to get memory back. {} MiB were left, {} clients are",
+					 std::exchange(_closedClients, 0), leftMiB, _sessions.size());
+		_loggedClosedAt = now;
+	}
+
+	guardMemoryAfter(decision.nextLook);
+}
+
+
+void
+Daemon::guardMemoryAfter(std::chrono::milliseconds delay) noexcept {
+	auto const look = [this](auto const&... error) {
+		if ((!error && ...) && !_listeners.empty()) {
+			guardMemory();
+		}
+	};
+	auto const allocator = ReservedFor<std::byte>{_guardStorage};
+	try {
+		_guardTimer.expires_after(delay);
+		_guardTimer.async_wait(asio::bind_allocator(allocator, look));
+	} catch (std::exception const&) {  // Asio has no memory for one more timer: do not wait, but let others go first
+		asio::post(_iocontext, asio::bind_allocator(allocator, look));
 	}
 }
 
@@ -478,6 +573,7 @@ Daemon::terminate() {
 	asio::error_code ignored;
 	_stopSignals.cancel(ignored);
 	_reloadSignals.cancel(ignored);
+	_guardTimer.cancel();
 
 	for (auto const& listener : _listeners) {
 		listener->terminate();

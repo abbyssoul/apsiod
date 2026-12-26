@@ -44,6 +44,7 @@ namespace {
 constexpr std::string_view EventNames[] = {
 	"connected",	"accept_failed", "refused_full", "handshake_failed",
 	"login_denied", "no_memory",	 "timed_out",	 "failed",
+	"refused_busy", "shed",
 };
 static_assert(std::size(EventNames) == apsio::ClientEventCount);
 

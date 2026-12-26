@@ -148,7 +148,7 @@ IPAddressAllow=localhost
 | `apsiod.loop.delay` | How long a new event waits until the server gets to it, measured once a second. Every client waits that long |
 | `apsiod.loop.stalled` | For how long the server has not got to anything. It should be near 0 |
 | `apsiod.handshake.duration` | Time of TLS handshakes, with the way to the client and back |
-| `apsiod.clients` | Clients by `event`: `connected`, `refused_full`, `handshake_failed`, `login_denied`, `timed_out`, ... |
+| `apsiod.clients` | Clients by `event`: `connected`, `refused_full`, `handshake_failed`, `login_denied`, `timed_out`, ... If there are any `refused_busy` or `shed`, the computer was [short of memory](#too-many-clients) |
 | `apsiod.sessions` | Connections now |
 | `apsiod.io` | Bytes of files by `direction` (`read`, `write`) |
 | `apsiod.memory.used`, `.limit` | Memory for messages and sessions, and `memory-mib` |
@@ -162,6 +162,25 @@ Prometheus writes these names in its own way: `apsiod_request_duration_seconds_b
 ```
 histogram_quantile(0.99, sum by (le) (rate(apsiod_request_duration_seconds_bucket{type="read"}[5m])))
 ```
+
+## Too many clients
+
+apsiod gives up some clients rather than end for all of them. Every quarter of a second it looks at how much memory the
+computer has left, and the limits of its service, such as `MemoryMax`:
+
+- With less than one and a half times `reserve-mib`, it refuses new clients, until there is twice as much.
+- With less than `reserve-mib`, it closes the connections of the newest clients of each endpoint, about 500 at a time.
+  It stops when there is enough memory, or only 64 clients are left.
+
+By default, `reserve-mib` is a tenth of the memory. The log says when this begins and ends:
+
+```
+The system has only 1842 MiB of memory left: no more clients than 100000 for now
+```
+
+A client whose connection is closed gets an error for what it was doing, and what it was writing may be written in part.
+So this is for emergencies: if it happens, lower `max-clients` or `memory-mib`, or add memory. `memory-mib` alone can not
+prevent it, as [the kernel needs memory for each client too](load-test-monitoring.md#6-100000-clients-that-write-at-once-need-too-much-memory).
 
 ## Client
 
