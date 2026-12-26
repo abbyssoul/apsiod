@@ -31,6 +31,7 @@
 #include <solace/stringView.hpp>
 
 #include <iosfwd>
+#include <string>
 
 
 namespace apsiod {
@@ -50,6 +51,24 @@ struct TlsFiles {
 	Solace::StringView userDomain;  //!< Not a file: domain of the email addresses in certificates
 	Solace::StringView revoked;
 	Solace::StringView pinnedKeys;
+};
+
+
+/// Where metrics are sent. It is not encrypted, so that can only be this computer.
+struct Collector {
+	/// Port of collectors for OTLP over HTTP, if none is given.
+	static constexpr Solace::uint16 DefaultPort = 4318;
+
+	static constexpr Solace::uint16 DefaultInterval = 15;
+	static constexpr Solace::uint16 MaxInterval		= 3600;
+
+	bool		   isIPv6{false};  //!< Then the address is ::1
+	Solace::uint32 address{0};  //!< IPv4 address from 127.0.0.0/8, the first byte is the highest
+	Solace::uint16 port{DefaultPort};
+	Solace::uint16 interval{DefaultInterval};  //!< Seconds from one time to the next
+
+	/// Address and port, such as "127.0.0.1:4318".
+	std::string name() const;
 };
 
 
@@ -87,6 +106,9 @@ struct Config {
 	Solace::Optional<Solace::uint16> sendThreads;  //!< "send-threads": none if it is not given
 
 	apsio::LogLevel logLevel{apsio::LogLevel::Info};
+
+	Solace::Optional<Collector>		 telemetry;	 //!< "telemetry": nothing is measured if it is not given
+	Solace::Optional<Solace::uint16> telemetryInterval;	 //!< "telemetry-interval": also in telemetry, if that is given
 
 	bool isGateway() const noexcept { return !forwardTo.empty(); }
 };

@@ -24,6 +24,8 @@
 
 #include "config.hpp"
 #include "log.hpp"
+#include "metrics.hpp"
+#include "telemetry.hpp"
 
 #include <apsio/server.hpp>
 
@@ -104,6 +106,9 @@ private:
 	Solace::Optional<Solace::uint32> _gatewayUid;
 	std::string						 _keyFile;  //!< Private key, or empty
 	bool							 _isGateway;
+	Solace::Optional<Collector>		 _collector;
+	std::string						 _endpoint;	 //!< The first one, which tells this daemon from others
+	std::unique_ptr<Metrics>		 _metrics;  //!< Or nullptr, if nobody wants them
 
 	// The order matters: the server is destroyed before what it uses, and the threads before what they work on
 	Solace::MemoryManager			_memory;
@@ -113,6 +118,7 @@ private:
 	std::optional<asio::thread_pool> _fileThreads;  //!< They wait for disks
 	std::optional<asio::thread_pool> _sendThreads;  //!< They send and encrypt what is large
 	apsio::Server					_server;
+	std::optional<Telemetry>		_telemetry;
 	asio::signal_set				_stopSignals;
 	asio::signal_set				_reloadSignals;
 

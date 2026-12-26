@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <charconv>
 #include <concepts>
+#include <format>
 #include <limits>
 #include <ostream>
 
@@ -163,6 +164,12 @@ struct Reader {
 		if (key.equals("log-level")) {
 			return readLevel(value);
 		}
+		if (key.equals("telemetry")) {
+			return readCollector(value);
+		}
+		if (key.equals("telemetry-interval")) {
+			return readNumber(value, uint16{1}, Collector::MaxInterval, config.telemetryInterval);
+		}
 		if (key.equals("tls-kernel")) {
 			auto const isYes = value.equals("yes");
 			if (!isYes && !value.equals("no")) {
@@ -263,6 +270,49 @@ struct Reader {
 		return "it has to be error, warning, info or debug";
 	}
 
+	StringLiteral readCollector(StringView value) noexcept {
+		constexpr auto Reason = StringLiteral{"it has to be http:// and an address of this computer, such as "
+											  "http://127.0.0.1:4318"};
+		constexpr auto Scheme	= StringLiteral{"http://"};
+		constexpr auto Loopback = StringLiteral{"[::1]"};
+		if (!value.startsWith(Scheme)) {
+			return Reason;
+		}
+
+		auto	   rest		 = value.substring(Scheme.size());
+		auto	   collector = Collector{};
+		auto const isIPv6	 = rest.startsWith(Loopback);
+		if (isIPv6) {
+			collector.isIPv6 = true;
+			rest			 = rest.substring(Loopback.size());
+		} else {
+			for (auto i = 0; i < 4; ++i) {
+				auto part = byte{0};
+				auto const [ptr, ec] = std::from_chars(rest.begin(), rest.end(), part);
+				if (ec != std::errc{} || (i == 0 && part != 127)) {
+					return Reason;
+				}
+				collector.address = (collector.address << 8) | part;
+				rest			  = rest.substring(static_cast<StringView::size_type>(ptr - rest.begin()));
+				if (i < 3) {
+					if (!rest.startsWith('.')) {
+						return Reason;
+					}
+					rest = rest.substring(1);
+				}
+			}
+		}
+		if (!rest.empty()) {
+			if (!rest.startsWith(':')
+				|| !readNumber(rest.substring(1), uint16{1}, std::numeric_limits<uint16>::max(), collector.port).empty()) {
+				return Reason;
+			}
+		}
+
+		config.telemetry = collector;
+		return {};
+	}
+
 	/// @param dest A number, or an optional one.
 	template <std::unsigned_integral T, typename Dest>
 	static StringLiteral readNumber(StringView value, T min, T max, Dest& dest) noexcept {
@@ -341,6 +391,10 @@ findMismatch(Config const& config) noexcept {
 					   .reason = "it has no effect with 'forward': set it for the daemons of the users"};
 	}
 
+	if (config.telemetryInterval && !config.telemetry) {
+		return Problem{.key = "telemetry-interval", .reason = "it has no effect without 'telemetry'"};
+	}
+
 	auto const acceptsUnix = config.acceptsLocalUsers || config.acceptsGateway;
 	if (!config.acceptsCertificates && !acceptsUnix) {
 		return Problem{.key = "auth", .reason = "it is missing: there is no default"};
@@ -395,6 +449,17 @@ apsiod::operator<< (std::ostream& out, Problem const& problem) {
 }
 
 
+std::string
+Collector::name() const {
+	if (isIPv6) {
+		return std::format("[::1]:{}", port);
+	}
+
+	return std::format("{}.{}.{}.{}:{}", address >> 24, (address >> 16) & 0xff, (address >> 8) & 0xff, address & 0xff,
+					   port);
+}
+
+
 Result<Config, Problem>
 apsiod::parseConfig(StringView text) noexcept {
 	if (text.contains('\0')) {  // It would end a path early
@@ -440,6 +505,10 @@ apsiod::parseConfig(StringView text) noexcept {
 
 	if (auto mismatch = findMismatch(reader.config)) {
 		return mv(*mismatch);
+	}
+
+	if (reader.config.telemetryInterval) {
+		(*reader.config.telemetry).interval = *reader.config.telemetryInterval;
 	}
 
 	return Ok(mv(reader.config));

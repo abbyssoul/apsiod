@@ -216,6 +216,34 @@ In the journal of systemd each line has its priority, so
 .B "journalctl \-p warning"
 leaves out the rest.
 Anywhere else it begins with the time and its level.
+.SH METRICS
+.TP
+.BI telemetry: " URL"
+Measure requests, and send the numbers to a collector for OpenTelemetry on this computer, such as Grafana Alloy.
+The URL is
+.B http://
+with a loopback address, and a port unless it is 4318:
+.BR http://127.0.0.1:4318 " or"
+.BR http://[::1]:4318 .
+It is not encrypted, so other computers are refused.
+Without this setting nothing is measured or sent.
+.TP
+.BI telemetry-interval: " SECONDS"
+How often to send, from 1 to 3600, by default 15.
+.PP
+The protocol is OTLP over HTTP, with JSON.
+There are times and results of requests by their type, bytes, sessions, clients who were refused, memory, and what waits
+for threads or memory.
+No number has the name of a client or a file, but the collector learns the names of the computer and of the user who
+runs the daemon.
+.PP
+Clients never wait for the collector.
+While it is gone the numbers go on, and it gets the new totals once it is back.
+The log tells when that begins and ends.
+.PP
+The service
+.B apsiod\-user@
+has no access to the network, and needs a change for this: see the setup guide.
 .SH EXAMPLE
 .EX
 listen: tls:[::]:5640

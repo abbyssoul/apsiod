@@ -207,6 +207,12 @@ Log::setLevel(apsio::LogLevel level) noexcept {
 }
 
 
+std::size_t
+Log::lostLines() const noexcept {
+	return _thread->discard_counter();
+}
+
+
 void
 Log::write(apsio::LogLevel level, Solace::StringView text) noexcept {
 	try {

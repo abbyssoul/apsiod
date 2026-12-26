@@ -24,6 +24,9 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
   `docs/example.conf`.
 - Log through `Log`, never to stderr directly: whoever serves clients must not wait for whoever reads the log. Keep
   `discard_new`: with spdlog's default, `block`, a log that nobody read stopped the server for everybody.
+- Metrics: a new number goes into `Metrics` (fixed size, one writer: the server's thread), `toOtlp`, the table in
+  `docs/setup.md` and `TelemetryTest`. Never use the name of a client or a file as a label: each value is a series of its
+  own. Clients must never wait for the collector: only the thread of `Telemetry` talks to it.
 - One daemon serves the files of one user, the one that runs it, and refuses root. The library accesses all files as
   the user of the process, so letting anyone else in would give them that user's rights.
 - Several users have a gateway, which only passes connections on, and a daemon each. Whatever needs root is left to

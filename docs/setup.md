@@ -100,6 +100,66 @@ sudo systemctl enable --now apsiod-user@alice.socket apsiod-user@bob.socket
 
 Nothing else may run as the account `apsiod`. The daemons of users trust it to have checked who a client is.
 
+## Metrics
+
+With one setting, apsiod sends numbers about its work to a collector for OpenTelemetry on the same computer. It is off by
+default, and then nothing is measured.
+
+```
+telemetry: http://127.0.0.1:4318
+```
+
+The collector has to accept metrics by OTLP over HTTP. For Grafana Alloy that is, with the address of your Prometheus:
+
+```
+otelcol.receiver.otlp "local" {
+  http { endpoint = "127.0.0.1:4318" }
+  output { metrics = [otelcol.exporter.prometheus.local.input] }
+}
+otelcol.exporter.prometheus "local" {
+  forward_to = [prometheus.remote_write.local.receiver]
+}
+prometheus.remote_write "local" {
+  endpoint { url = "http://127.0.0.1:9090/api/v1/write" }
+}
+```
+
+A gateway and the daemons of users each send their own. The service of a user's daemon has no network at all, so it needs
+an exception for this computer, by `systemctl edit apsiod-user@`:
+
+```
+[Service]
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+```
+
+| Metric | What it tells |
+| --- | --- |
+| `apsiod.requests` | Requests by `type` and `result` (`ok`, `error`). An error is often normal, such as a file that is not there |
+| `apsiod.request.duration` | Time by `type`, from when a request has arrived until its answer is sent. Slow clients make it longer |
+| `apsiod.disk.duration` | Time by `type` on a thread for files, mostly waiting for the disk |
+| `apsiod.thread.wait.duration` | How long requests waited for such a thread. If it grows, more `file-threads` may help |
+| `apsiod.memory.wait.duration` | How long requests waited for memory, of those that had to. If there are many, raise `memory-mib` |
+| `apsiod.send.duration` | From when an answer was ready until it was sent: the network and the client |
+| `apsiod.loop.delay` | How long a new event waits until the server gets to it, measured once a second. Every client waits that long |
+| `apsiod.loop.stalled` | For how long the server has not got to anything. It should be near 0 |
+| `apsiod.handshake.duration` | Time of TLS handshakes, with the way to the client and back |
+| `apsiod.clients` | Clients by `event`: `connected`, `refused_full`, `handshake_failed`, `login_denied`, `timed_out`, ... |
+| `apsiod.sessions` | Connections now |
+| `apsiod.io` | Bytes of files by `direction` (`read`, `write`) |
+| `apsiod.memory.used`, `.limit` | Memory for messages and sessions, and `memory-mib` |
+| `apsiod.threads`, `.busy` | Threads there are and that work, `for` `files` and `sending` |
+| `apsiod.queue`, `.peak` | What waits now, and the most since the last time, `for` `files`, `sending`, `memory` and `turn` (to send a large answer) |
+| `apsiod.log.lost` | Lines that are missing in the log, as it was not read in time |
+
+Prometheus writes these names in its own way: `apsiod_request_duration_seconds_bucket`, for example. This is the time that
+99% of the reads take at most:
+
+```
+histogram_quantile(0.99, sum by (le) (rate(apsiod_request_duration_seconds_bucket{type="read"}[5m])))
+```
+
 ## Client
 
 First check, which does not need root and says what is wrong if something is:

@@ -21,6 +21,7 @@
 #include <solace/output_utils.hpp>
 #include <solace/posixErrorDomain.hpp>
 
+#include <asio/ip/host_name.hpp>
 #include <asio/post.hpp>
 
 #include <algorithm>
@@ -45,6 +46,8 @@ namespace {
 
 /// Fids of one client. A client that caches keeps one for each file that it has seen.
 constexpr uint32 MaxFids = 64 * 1024;
+
+constexpr char VersionText[] = APSIOD_VERSION;
 
 
 std::string
@@ -223,6 +226,13 @@ Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Optional<uint
 	, _gatewayUid{mv(gatewayUid)}
 	, _keyFile{toString(config.tls.key)}
 	, _isGateway{config.isGateway()}
+	, _collector{mode == Mode::Serve ? config.telemetry : none}
+	, _endpoint{config.endpoints.empty() ? "systemd" : describe(config.endpoints[0])}
+	, _metrics{_collector
+				   ? std::make_unique<Metrics>(
+						 countThreads(config, mode, config.fileThreads, Config::DefaultFileThreads),
+						 countThreads(config, mode, config.sendThreads, 0))
+				   : nullptr}
 	, _memory{MemoryManager::size_type{config.memoryMiB} * 1024 * 1024}
 	, _iocontext{1}
 	, _vfs{kasofs::User{0, 0}, kasofs::FilePermissions{0555}}  // Nobody attaches as root, so nobody can change it
@@ -230,7 +240,7 @@ Daemon::Daemon(PassKey, Config const& config, Log& log, User user, Optional<uint
 			  apsio::Workers{
 				  start(_fileThreads, countThreads(config, mode, config.fileThreads, Config::DefaultFileThreads)),
 				  start(_sendThreads, countThreads(config, mode, config.sendThreads, 0))},
-			  &log}
+			  &log, _metrics.get()}
 	, _stopSignals{_iocontext}
 	, _reloadSignals{_iocontext} {
 	_hasFileThreads.store(_fileThreads.has_value(), std::memory_order_release);
@@ -418,8 +428,18 @@ Daemon::run() {
 	} else {
 		_log.info("Serving the files of '{}'", _user.name);
 	}
+	if (_collector) {
+		_telemetry.emplace(*_collector, Identity{asio::ip::host_name(), _user.name, _endpoint, VersionText},
+						   *_metrics, _log, _iocontext, [this]() noexcept { _metrics->update(_server.takeStats()); });
+		_log.info("Sending metrics to {}", (*_collector).name());
+	}
 	notifyServiceManager("READY=1");
 	_iocontext.run();
+
+	if (_telemetry) {  // It sends the numbers once more
+		_metrics->update(_server.takeStats());
+		_telemetry.reset();
+	}
 }
 
 

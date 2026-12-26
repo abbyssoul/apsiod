@@ -23,6 +23,8 @@ It needs the openssl command, to make certificates for each run.
 
 import concurrent.futures
 import hashlib
+import http.server
+import json
 import os
 import pwd
 import re
@@ -34,6 +36,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -860,6 +863,295 @@ class LogTest(DaemonTestCase):
         with self.connect_unix() as client:
             client.attach("home")
         self.wait_for_log(daemon, "TAttach")
+
+
+class Collector:
+    """A collector for OTLP over HTTP on this computer. It keeps what it gets, already checked and in simple form."""
+
+    def __init__(self, status=200, address="127.0.0.1", port=0):
+        collector = self
+        self.status, self.received, self.problems = status, [], []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                try:
+                    body = self.rfile.read(int(self.headers["Content-Length"]))
+                    assert (self.path, self.headers["Content-Type"]) == ("/v1/metrics", "application/json"), self.path
+                    collector.received.append(Metrics(json.loads(body)))
+                except Exception as problem:  # pylint: disable=broad-except
+                    collector.problems.append(repr(problem))
+                self.send_response(collector.status)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *_):  # pylint: disable=arguments-differ
+                pass
+
+        class Server(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
+
+        self.server = Server((address, port), Handler)
+        self.port = self.server.server_address[1]
+        self.url = f"http://[{address}]:{self.port}" if ":" in address else f"http://{address}:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,))
+        self.thread.start()
+
+    def close(self):
+        if self.thread:
+            self.server.shutdown()
+            self.thread.join()
+            self.server.server_close()
+            self.thread = None
+
+
+class Metrics:
+    """One request of OTLP: numbers by the name of the metric and the values of its attributes."""
+
+    def __init__(self, request):
+        (resource,) = request["resourceMetrics"]
+        self.resource = self.attributes(resource["resource"])
+        (scope,) = resource["scopeMetrics"]
+        self.values = {}
+        for metric in scope["metrics"]:
+            assert metric["unit"]
+            (kind,) = {"sum", "gauge", "histogram"} & set(metric)
+            data = metric[kind]
+            assert kind == "gauge" or data["aggregationTemporality"] == 2
+            assert kind != "sum" or data["isMonotonic"] is True
+            assert data["dataPoints"], metric["name"]
+            for point in data["dataPoints"]:
+                key = (metric["name"].removeprefix("apsiod."), *self.attributes(point).values())
+                assert key not in self.values, key
+                assert int(point["startTimeUnixNano"]) <= int(point["timeUnixNano"])
+                self.values[key] = self.histogram(point) if kind == "histogram" else self.number(point)
+
+    @staticmethod
+    def attributes(owner):
+        return {a["key"]: a["value"]["stringValue"] for a in owner["attributes"]}
+
+    @staticmethod
+    def number(point):
+        if "asInt" in point:
+            assert isinstance(point["asInt"], str)  # JSON has no integers of 64 bits
+            return int(point["asInt"])
+        return float(point["asDouble"])
+
+    @staticmethod
+    def histogram(point):
+        counts = [int(count) for count in point["bucketCounts"]]
+        bounds = point["explicitBounds"]
+        assert len(counts) == len(bounds) + 1 and bounds == sorted(bounds)
+        assert int(point["count"]) == sum(counts)
+        return sum(counts), point["sum"]
+
+    def __getitem__(self, key):
+        return self.values[key if isinstance(key, tuple) else (key,)]
+
+    def get(self, *key):
+        return self.values.get(key, 0)
+
+
+class TelemetryTest(DaemonTestCase):
+    """Metrics for a collector that works, or does not."""
+
+    def collector(self, *arguments, **settings):
+        collector = Collector(*arguments, **settings)
+        self.addCleanup(collector.close)
+        return collector
+
+    def start_measured(self, url, settings=None, name="apsiod.conf"):
+        return self.start({**(settings or self.local_settings()), "telemetry": url, "telemetry-interval": 1}, name)
+
+    def wait_for(self, collector, condition):
+        """@return The first metrics that it holds for."""
+        end = time.monotonic() + DEADLINE
+        while True:
+            self.assertEqual([], collector.problems)
+            for metrics in list(collector.received):
+                if condition(metrics):
+                    return metrics
+            self.assertLess(time.monotonic(), end, collector.received[-1].values if collector.received else "nothing")
+            time.sleep(0.02)
+
+    def last(self, daemon, collector):
+        """Stop the daemon. @return What it sent at the end."""
+        self.stop(daemon)
+        self.assertEqual([], collector.problems)
+        return collector.received[-1]
+
+    def use(self, client):
+        client.attach("home")
+        client.walk(1, "hello")
+        client.open(1)
+        self.assertEqual(b"Hello\n", client.read(1))
+
+    def test_requests_and_sessions(self):
+        for connect, settings in ((self.connect_tls, self.tls_settings), (self.connect_unix, self.local_settings)):
+            with self.subTest(connect.__name__):
+                collector = self.collector()
+                daemon = self.start_measured(collector.url, settings(send_threads=2), connect.__name__)
+                with connect() as client, connect() as other:
+                    self.use(client)
+                    self.assertRaises(RemoteError, client.walk, 2, "none")
+                    self.assertRaises(RemoteError, other.attach, "home", "nobody")
+                    seen = self.wait_for(collector, lambda m: m["sessions"] == 2)
+                    self.assertEqual(256 * 1024 * 1024, seen["memory.limit"])
+                    self.assertEqual((16, 2), (seen["threads", "files"], seen["threads", "sending"]))
+                metrics = self.last(daemon, collector)
+                self.assertEqual(1, metrics["requests", "read", "ok"])
+                self.assertEqual(1, metrics["requests", "walk", "ok"])
+                self.assertEqual(1, metrics["requests", "walk", "error"])
+                self.assertEqual(2, metrics["requests", "version", "ok"])
+                self.assertEqual(2, metrics["request.duration", "walk"][0])
+                self.assertEqual(6, metrics["io", "read"])
+                self.assertEqual(0, metrics["io", "write"])
+                self.assertEqual(2, metrics["clients", "connected"])
+                self.assertEqual(1, metrics["clients", "login_denied"])
+                self.assertEqual(2 if connect == self.connect_tls else 0, metrics["handshake.duration"][0])
+                self.assertLess(0, metrics["loop.delay"][0])
+                self.assertEqual("apsiod", metrics.resource["service.name"])
+                self.assertIn(USER.pw_name, metrics.resource["service.instance.id"])
+
+    def test_work_on_threads(self):
+        data = os.urandom(3 * 1024 * 1024)
+        with open(self.path("home/large"), "wb") as file:
+            file.write(data)
+        os.chmod(self.path("home/large"), 0o644)
+        collector = self.collector()
+        daemon = self.start_measured(collector.url, self.tls_settings(send_threads=2))
+        with self.connect_tls() as client:
+            client.version(1024 * 1024 + 24)
+            client.attach("home")
+            client.walk(1, "large")
+            client.open(1)
+            received = 0
+            while more := len(client.read(1, 1024 * 1024, received)):
+                received += more
+            client.walk(2)
+            client.create(2, "new")
+            client.write(2, data[:50000])
+        metrics = self.last(daemon, collector)
+        self.assertEqual(len(data), metrics["io", "read"])
+        self.assertEqual(50000, metrics["io", "write"])
+        self.assertLessEqual(1, metrics["disk.duration", "write"][0])
+        self.assertLessEqual(metrics["disk.duration", "write"][1], metrics["request.duration", "write"][1])
+
+    def test_ipv6(self):
+        collector = self.collector(address="::1")
+        self.start_measured(collector.url)
+        self.wait_for(collector, lambda m: m["sessions"] == 0)
+
+    def test_threads(self):
+        """There is one more, and none if it is off."""
+        collector = self.collector()
+        for count, settings in ((2, {}), (3, {"telemetry": collector.url})):
+            with self.subTest(settings):
+                daemon = self.start(self.local_settings(file_threads=0, **settings), f"threads-{count}")
+                self.assertEqual(count, len(os.listdir(f"/proc/{daemon.pid}/task")))
+                self.stop(daemon)
+
+    def test_collector_that_is_gone(self):
+        """It is told once, clients do not notice, and all numbers arrive when there is one again."""
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            port = probe.getsockname()[1]
+        daemon = self.start_measured(f"http://127.0.0.1:{port}")
+        self.wait_for_log(daemon, f"Can not send metrics to 127.0.0.1:{port}: Connection refused")
+        with self.connect_unix() as client:
+            self.use(client)
+            time.sleep(2.2)
+            self.assertEqual(1, self.log_of(daemon).count("Can not send metrics"))
+            collector = self.collector(port=port)
+            self.wait_for(collector, lambda m: m.get("requests", "read", "ok") == 1)
+            self.wait_for_log(daemon, "Metrics are sent again")
+            collector.close()
+            self.wait_for_log(daemon, "Can not send metrics", 2)
+        self.stop(daemon)
+
+    def test_collector_that_refuses(self):
+        collector = self.collector(status=404)
+        daemon = self.start_measured(collector.url)
+        self.wait_for_log(daemon, "it answered with status 404")
+        self.stop(daemon)
+
+    def test_collector_that_misbehaves(self):
+        """It never accepts, never answers, answers slowly, or answers nonsense: nobody else waits."""
+
+        def silent(_):
+            time.sleep(DEADLINE)
+
+        def slow(connection):
+            for letter in b"HTTP/1.1 200 OK\r\n\r\n":
+                connection.sendall(bytes([letter]))
+                time.sleep(1)
+
+        def rude(connection):
+            connection.recv(10)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+        def verbose(connection):
+            connection.recv(100000)
+            connection.sendall(b"\0\xff\r\n" * 100000)
+
+        # The interval is so long that what is sent at the end is what has to wait, or the first one still does
+        for behaviour, problem in ((None, None), (silent, None), (slow, None), (rude, "Can not send metrics"),
+                                   (verbose, "its answer is not HTTP")):
+            with self.subTest(behaviour), socket.create_server(("127.0.0.1", 0), backlog=1) as listening:
+
+                def serve():
+                    while True:
+                        try:
+                            connection = listening.accept()[0]
+                        except OSError:
+                            return
+                        with connection:
+                            try:
+                                behaviour(connection)
+                            except OSError:
+                                pass
+
+                if behaviour:
+                    threading.Thread(target=serve, daemon=True).start()
+                name = behaviour.__name__ if behaviour else "deaf"
+                daemon = self.start(self.local_settings(telemetry=f"http://127.0.0.1:{listening.getsockname()[1]}",
+                                                        telemetry_interval=1), name)
+                end = time.monotonic() + 1.5  # The first is sent after a second
+                longest = 0
+                with self.connect_unix() as client:
+                    client.attach("home")
+                    client.walk(1, "hello")
+                    client.open(1)
+                    while time.monotonic() < end:
+                        begin = time.monotonic()
+                        self.assertEqual(b"Hello\n", client.read(1))
+                        longest = max(longest, time.monotonic() - begin)
+                self.assertLess(longest, 0.8)
+                if problem:
+                    self.wait_for_log(daemon, problem)
+                begin = time.monotonic()
+                self.stop(daemon)
+                self.assertLess(time.monotonic() - begin, 3.5)  # Once for what is being sent, and once for the last
+                listening.shutdown(socket.SHUT_RDWR)
+
+    def test_gateway(self):
+        sockets = self.path("users")
+        os.mkdir(sockets)
+        collector = self.collector()
+        settings = self.tls_settings(forward=sockets)
+        del settings["share"]
+        daemon = self.start_measured(collector.url, settings)
+        self.assertRaises((OSError, EOFError), self.connect_tls, None)
+        self.assertRaises((OSError, EOFError), self.connect_tls)  # The user has no server
+        metrics = self.last(daemon, collector)
+        self.assertEqual(1, metrics["handshake.duration"][0])
+        self.assertEqual(1, metrics["clients", "handshake_failed"])
+        self.assertNotIn(("requests", "attach", "ok"), metrics.values)
+
+    def test_settings(self):
+        self.assertRefused(self.local_settings(telemetry="http://192.0.2.1:4318"), "an address of this computer", 78)
+        self.assertEqual(0, self.check(self.local_settings(telemetry="http://127.0.0.1:1")).returncode)
 
 
 class AddressTest(DaemonTestCase):

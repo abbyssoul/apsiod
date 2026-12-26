@@ -3,6 +3,8 @@ set(TEST_SOURCE_FILES
         ci/teamcity_gtest.cpp
         main_gtest.cpp
         test_config.cpp
+        test_metrics.cpp
+        test_telemetry.cpp
     )
 
 find_package(GTest REQUIRED)

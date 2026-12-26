@@ -3,7 +3,9 @@ add_library(${PROJECT_NAME}_core STATIC
         config.cpp
         daemon.cpp
         log.cpp
+        metrics.cpp
         serviceManager.cpp
+        telemetry.cpp
     )
 target_compile_features(${PROJECT_NAME}_core PUBLIC cxx_std_23)
 target_include_directories(${PROJECT_NAME}_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -15,6 +17,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         libclime::libclime
         -Wl,-z,relro,-z,now
     )
+target_compile_definitions(${PROJECT_NAME}_core PRIVATE APSIOD_VERSION="${PROJECT_VERSION}")
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         APSIOD_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
         APSIOD_VERSION_MINOR=${PROJECT_VERSION_MINOR}

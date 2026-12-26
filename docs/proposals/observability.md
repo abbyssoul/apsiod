@@ -1,7 +1,7 @@
 # Proposal: logs, metrics, traces and profiles
 
-**Status:** proposed on 26 December 2026. The logs, steps 1 and 2 of the [plan](#plan), are built. Metrics and traces are
-not.
+**Status:** proposed on 26 December 2026. Logs and metrics, steps 1 to 4 of the [plan](#plan), are built: see
+[Setup](../setup.md#metrics) for the metrics. Traces are not.
 
 ## In short
 
@@ -88,9 +88,20 @@ apsiod.
 
 Never a label with a user's or file's name: each value would be a series of its own.
 
-**Cost:** timing and counting a request takes 53 ns on the workstation, mostly two looks at the clock. That is 0.8% of
-the thread at 144,000 `getattr`/s, which is its limit there. When it is off, it is one comparison. To be confirmed in
-the server itself, on the Pi too, before it is merged.
+**As built**, there is more than in this table: how long a new event waits until the server's thread gets to it, asked once
+a second, and the longest that each queue was since the last time.
+
+**Cost**, measured in the server on the workstation with `getattr` over a Unix socket, 9 rounds of 1.5 s each, medians:
+
+| | Processor time of a request | 1 client, typical | 16 clients with 8 requests each |
+| --- | --- | --- | --- |
+| Before | 1.78 µs | 7.8 µs | 563,000/s |
+| Off | 1.77 µs | 7.6 µs | 567,000/s |
+| On | 1.90 µs | 7.7 µs | 527,000/s |
+
+So it costs nothing when it is off, and 0.1 µs for each request when it is on, twice what was estimated: there are
+more looks at the clock than two. That is 7% in this worst case, as nothing is cheaper than these requests, and less
+of anything that uses TLS, the network or a disk. Not measured on the Pi yet.
 
 ## Traces
 
@@ -123,6 +134,9 @@ trace-slower-than-ms: 100
 Without `telemetry` nothing is measured or sent. If the collector is gone, what it missed is dropped: a server never
 waits for its monitoring.
 
+The interval is `telemetry-interval`, by default 15 s. If the collector is slow, at most 5 s are spent on it each time, and
+1 s when apsiod stops.
+
 **A thread of its own** in apsiod does that, and nothing on the request path allocates: numbers are in a table of fixed
 size, spans in a ring of fixed size.
 
@@ -149,7 +163,7 @@ Each step has tests, and a measurement of what it costs.
 1. **Done: log interface** in libapsio, and nothing in it writes to stderr any more. It is the only one of our libraries that
    logs.
 2. **Done: spdlog in apsiod**, with the test above as an integration test: nobody reads the log, and clients are still served.
-3. **Request times** in libapsio, given to the application.
-4. **Metrics** in apsiod, sent by OTLP. The collector has to be told to accept them.
+3. **Done: request times** in libapsio, given to the application.
+4. **Done: metrics** in apsiod, sent by OTLP. Tested with a small collector of our own, not with Alloy yet. The collector has to be told to accept them.
 5. **Traces** of slow requests, by the same way.
 6. **A profile** under load, then a guide for administrators and an example dashboard.

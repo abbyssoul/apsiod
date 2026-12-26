@@ -381,6 +381,59 @@ TEST(TestConfig, logLevelIsChecked) {
 }
 
 
+TEST(TestConfig, telemetryGoesToThisComputerOnly) {
+	auto const collectorOf = [](std::string const& value) {
+		auto const text	  = std::string{kLocal} + "telemetry: " + value + "\n";
+		auto const config = parseConfig(view(text));
+		return config && (*config).telemetry ? (*(*config).telemetry).name() : std::string{"none"};
+	};
+	EXPECT_EQ("127.0.0.1:4318", collectorOf("http://127.0.0.1"));
+	EXPECT_EQ("127.0.0.1:9", collectorOf("http://127.0.0.1:9"));
+	EXPECT_EQ("127.1.20.255:65535", collectorOf("http://127.1.20.255:65535"));
+	EXPECT_EQ("[::1]:4318", collectorOf("http://[::1]"));
+	EXPECT_EQ("[::1]:80", collectorOf("http://[::1]:80"));
+
+	for (auto const* value :
+		 {"127.0.0.1:4318", "https://127.0.0.1", "http://", "http://localhost:4318", "http://10.0.0.1:4318",
+		  "http://127.0.0", "http://127.0.0.", "http://127.0.0.256", "http://127.0.0.1.1", "http://127.0.0.1:",
+		  "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:4318/", "http://127.0.0.1/v1/metrics",
+		  "http://127.0.0.1@10.0.0.1", "http://[::]", "http://[::1", "http://[::1]4318", "yes"}) {
+		EXPECT_EQ("line 4: 'telemetry': it has to be http:// and an address of this computer, such as "
+				  "http://127.0.0.1:4318",
+				  problemOf(std::string{kLocal} + "telemetry: " + value + "\n"))
+			<< value;
+	}
+}
+
+
+TEST(TestConfig, telemetryIsOff) {
+	auto const text	  = std::string{kLocal};
+	auto const config = parseConfig(view(text));
+	ASSERT_TRUE(config);
+	EXPECT_FALSE((*config).telemetry);
+}
+
+
+TEST(TestConfig, telemetryInterval) {
+	auto const intervalOf = [](std::string const& settings) {
+		auto const text	  = kLocal + settings;
+		auto const config = parseConfig(view(text));
+		return config && (*config).telemetry ? int{(*(*config).telemetry).interval} : 0;
+	};
+	EXPECT_EQ(15, intervalOf("telemetry: http://127.0.0.1\n"));
+	EXPECT_EQ(1, intervalOf("telemetry: http://127.0.0.1\ntelemetry-interval: 1\n"));
+	EXPECT_EQ(3600, intervalOf("telemetry-interval: 3600\ntelemetry: http://127.0.0.1\n"));
+
+	for (auto const* value : {"0", "3601", "15s"}) {
+		EXPECT_EQ("line 4: 'telemetry-interval': it is not a number in the valid range",
+				  problemOf(std::string{kLocal} + "telemetry-interval: " + value + "\n"))
+			<< value;
+	}
+	EXPECT_EQ("'telemetry-interval': it has no effect without 'telemetry'",
+			  problemOf(std::string{kLocal} + "telemetry-interval: 30\n"));
+}
+
+
 TEST(TestConfig, threadsWithoutEffectAreAnError) {
 	auto const gateway = without(without(without(kValid, "listen: unix"), "share"), "auth") + "auth: certificate\n"
 						 "forward: /run/apsiod/users\n";

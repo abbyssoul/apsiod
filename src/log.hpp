@@ -65,12 +65,20 @@ public:
 	/// Drop all lines that matter less than this.
 	void setLevel(apsio::LogLevel level) noexcept;
 
+	/// Number of lines that were dropped, as the log was not read in time. Any thread can ask.
+	std::size_t lostLines() const noexcept;
+
 	/// Log a line of the library.
 	void write(apsio::LogLevel level, Solace::StringView text) noexcept override;
 
 	template <typename... Args>
 	void error(spdlog::format_string_t<Args...> format, Args&&... args) {
 		_logger->error(format, std::forward<Args>(args)...);
+	}
+
+	template <typename... Args>
+	void warning(spdlog::format_string_t<Args...> format, Args&&... args) {
+		_logger->warn(format, std::forward<Args>(args)...);
 	}
 
 	template <typename... Args>
