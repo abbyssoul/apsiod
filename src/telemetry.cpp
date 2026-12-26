@@ -263,6 +263,7 @@ apsiod::toOtlp(Metrics& metrics, Identity const& identity, Extras const& extras)
 	out.endMetric();
 
 	out.histogram("handshake.duration", metrics.handshakes);
+	out.histogram("receive.duration", metrics.receiving);
 	out.histogram("thread.wait.duration", metrics.waitForThread);
 	out.histogram("memory.wait.duration", metrics.waitForMemory);
 	out.histogram("send.duration", metrics.sending);

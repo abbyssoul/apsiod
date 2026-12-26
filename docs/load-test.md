@@ -170,4 +170,5 @@ Still open:
 - **100,000 at the same moment:** one thread does all handshakes, and clients give up before their turn.
 - **`max-clients` ends at 65,535** for each endpoint.
 - **934 clients waited for more than a minute** in the run with 6144, while the server was idle. All were on one of the
-  three client computers. Lost packets are a likely cause, but this was not verified. It did not happen again.
+  three client computers. Such delays came back
+  [with monitoring](load-test-monitoring.md#2-the-network-card-drops-packets): the server's network card drops packets.

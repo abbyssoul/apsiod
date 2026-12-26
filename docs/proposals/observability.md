@@ -101,7 +101,8 @@ a second, and the longest that each queue was since the last time.
 
 So it costs nothing when it is off, and 0.1 µs for each request when it is on, twice what was estimated: there are
 more looks at the clock than two. That is 7% in this worst case, as nothing is cheaper than these requests, and less
-of anything that uses TLS, the network or a disk. Not measured on the Pi yet.
+of anything that uses TLS, the network or a disk. With TLS and 1,000 clients on a real network it was
+[4% of the highest rate](../load-test-monitoring.md#what-metrics-cost). Not measured on the Pi yet.
 
 ## Traces
 
@@ -151,8 +152,8 @@ knows nothing of OTLP.
 
 Nothing to build, and nothing to turn on in apsiod. Pyroscope has no library for C++, but its eBPF profiler samples all
 processes of a computer, user code and kernel. The release build has its symbols (18,000 functions) and the tables to
-walk its stack, and `make install` keeps them. Not tried with apsiod yet. If stacks are cut short, we build with
-`-fno-omit-frame-pointer`.
+walk its stack, and `make install` keeps them. This works [with apsiod](../load-test-monitoring.md): names are readable and
+stacks are complete, without `-fno-omit-frame-pointer`.
 
 Packages of distributions are stripped, and then need their symbols apart. That is for when there are packages.
 
@@ -164,6 +165,7 @@ Each step has tests, and a measurement of what it costs.
    logs.
 2. **Done: spdlog in apsiod**, with the test above as an integration test: nobody reads the log, and clients are still served.
 3. **Done: request times** in libapsio, given to the application.
-4. **Done: metrics** in apsiod, sent by OTLP. Tested with a small collector of our own, not with Alloy yet. The collector has to be told to accept them.
+4. **Done: metrics** in apsiod, sent by OTLP. Tested with Alloy and Prometheus [under load](../load-test-monitoring.md).
+   Both have to be told to accept them.
 5. **Traces** of slow requests, by the same way.
-6. **A profile** under load, then a guide for administrators and an example dashboard.
+6. **Done: a profile** [under load](../load-test-monitoring.md). Still to do: a guide for administrators and an example dashboard.

@@ -21,6 +21,10 @@ RestartPreventExitStatus=78
 RuntimeDirectory=apsiod/%i
 # Every file that a client uses takes one or two
 LimitNOFILE=524288
+# When all clients come back at once, the journal would drop most lines about them by its own limit. There still is one,
+# so that nobody can fill the journal from outside and push out what others have logged
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=250000
 
 # It never needs more rights than those of the user
 NoNewPrivileges=yes

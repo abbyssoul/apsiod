@@ -50,6 +50,9 @@ Metrics::onRequest(apsio::RequestReport const& report) noexcept {
 		type->onDisk.add(report.worked);
 		waitForThread.add(report.queued);
 	}
+	if (report.receiving.count() > 0) {
+		receiving.add(report.receiving);
+	}
 	if (report.memoryWait.count() > 0) {
 		waitForMemory.add(report.memoryWait);
 	}

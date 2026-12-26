@@ -56,7 +56,9 @@ TEST(TestMetrics, boundsBelongToTheirBucket) {
 	EXPECT_EQ(6U, bucketOf(1ms));
 	EXPECT_EQ(17U, bucketOf(10s));
 	EXPECT_EQ(18U, bucketOf(10s + 1ns));
-	EXPECT_EQ(18U, bucketOf(24h * 365));
+	EXPECT_EQ(19U, bucketOf(60s));
+	EXPECT_EQ(20U, bucketOf(60s + 1ns));
+	EXPECT_EQ(20U, bucketOf(24h * 365));
 }
 
 
@@ -74,7 +76,13 @@ TEST(TestMetrics, requestsAreCountedByType) {
 	EXPECT_EQ(0U, metrics.typeCount());
 
 	metrics.onRequest({.type = 116, .bytesRead = 100, .total = 1ms, .sending = 1us});
-	metrics.onRequest({.type = 118, .usedThread = true, .bytesWritten = 7, .total = 5ms, .queued = 1ms, .worked = 2ms});
+	metrics.onRequest({.type		 = 118,
+					   .usedThread	 = true,
+					   .bytesWritten = 7,
+					   .receiving	 = 9s,
+					   .total		 = 5ms,
+					   .queued		 = 1ms,
+					   .worked		 = 2ms});
 	metrics.onRequest({.type = 116, .isError = true, .total = 1ms, .memoryWait = 3ms});
 
 	ASSERT_EQ(2U, metrics.typeCount());
@@ -87,6 +95,8 @@ TEST(TestMetrics, requestsAreCountedByType) {
 	EXPECT_EQ(2ms, metrics.type(1).onDisk.sum());
 	EXPECT_EQ(1ms, metrics.waitForThread.sum());
 	EXPECT_EQ(3ms, metrics.waitForMemory.sum());
+	EXPECT_EQ(9s, metrics.receiving.sum());
+	EXPECT_EQ(0U, metrics.receiving.buckets()[0].get());  // Only one did not arrive at once
 	EXPECT_EQ(100U, metrics.bytesRead.get());
 	EXPECT_EQ(7U, metrics.bytesWritten.get());
 }

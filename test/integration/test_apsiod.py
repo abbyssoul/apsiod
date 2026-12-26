@@ -843,7 +843,7 @@ class LogTest(DaemonTestCase):
             client.attach("home", "nobody")
         log = self.read_until(b"Attach denied")
         self.assertRegex(log, r"(?m)^<6>Serving the files of")
-        self.assertRegex(log, r"(?m)^<4>Attach denied")
+        self.assertRegex(log, r"(?m)^<4>Attach denied")  # A client on this computer has no address
 
     def test_other_readers_get_the_time(self):
         self.start_logging({"JOURNAL_STREAM": "1:2"})  # It is that of a parent, and this one goes elsewhere
@@ -1036,6 +1036,7 @@ class TelemetryTest(DaemonTestCase):
         metrics = self.last(daemon, collector)
         self.assertEqual(len(data), metrics["io", "read"])
         self.assertEqual(50000, metrics["io", "write"])
+        self.assertLessEqual(metrics["receive.duration"][0], 1)  # It can have arrived at once, but no other did not
         self.assertLessEqual(1, metrics["disk.duration", "write"][0])
         self.assertLessEqual(metrics["disk.duration", "write"][1], metrics["request.duration", "write"][1])
 

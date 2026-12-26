@@ -32,7 +32,8 @@ sudo systemctl enable --now apsiod@alice
 systemctl status apsiod@alice
 ```
 
-The log, with who connects and who is refused, is in `journalctl -u apsiod@alice`. Add `-p warning` to see only errors
+The log, with who connects and who is refused, is in `journalctl -u apsiod@alice`. Lines about a client on the network
+begin with its address and port, so `-g` finds all of one connection. Add `-p warning` to see only errors
 and who was refused.
 
 ### With many clients
@@ -114,15 +115,16 @@ The collector has to accept metrics by OTLP over HTTP. For Grafana Alloy that is
 ```
 otelcol.receiver.otlp "local" {
   http { endpoint = "127.0.0.1:4318" }
-  output { metrics = [otelcol.exporter.prometheus.local.input] }
+  output { metrics = [otelcol.exporter.otlphttp.local.input] }
 }
-otelcol.exporter.prometheus "local" {
-  forward_to = [prometheus.remote_write.local.receiver]
-}
-prometheus.remote_write "local" {
-  endpoint { url = "http://127.0.0.1:9090/api/v1/write" }
+otelcol.exporter.otlphttp "local" {
+  client { endpoint = "http://127.0.0.1:9090/api/v1/otlp" }
 }
 ```
+
+Prometheus accepts that only when it is started with `--web.enable-otlp-receiver`.
+
+Metrics cost [4% of the highest rate](load-test-monitoring.md#what-metrics-cost), and nothing measurable below that.
 
 A gateway and the daemons of users each send their own. The service of a user's daemon has no network at all, so it needs
 an exception for this computer, by `systemctl edit apsiod-user@`:
@@ -139,6 +141,7 @@ IPAddressAllow=localhost
 | `apsiod.requests` | Requests by `type` and `result` (`ok`, `error`). An error is often normal, such as a file that is not there |
 | `apsiod.request.duration` | Time by `type`, from when a request has arrived until its answer is sent. Slow clients make it longer |
 | `apsiod.disk.duration` | Time by `type` on a thread for files, mostly waiting for the disk |
+| `apsiod.receive.duration` | How long requests took to arrive, of those that did not arrive at once. If it is long, the network is full, or clients are slow |
 | `apsiod.thread.wait.duration` | How long requests waited for such a thread. If it grows, more `file-threads` may help |
 | `apsiod.memory.wait.duration` | How long requests waited for memory, of those that had to. If there are many, raise `memory-mib` |
 | `apsiod.send.duration` | From when an answer was ready until it was sent: the network and the client |

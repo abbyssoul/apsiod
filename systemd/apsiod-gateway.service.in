@@ -19,6 +19,10 @@ RestartSec=5
 # Mistakes in the settings do not go away by themselves
 RestartPreventExitStatus=78
 LimitNOFILE=524288
+# When all clients come back at once, the journal would drop most lines about them by its own limit. There still is one,
+# so that nobody can fill the journal from outside and push out what others have logged
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=250000
 
 # It needs its settings and certificates, the network, and the sockets of the users
 NoNewPrivileges=yes

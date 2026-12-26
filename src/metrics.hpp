@@ -71,9 +71,9 @@ public:
 	using Duration = std::chrono::nanoseconds;
 
 	/// Largest duration of each bucket, in microseconds. One more bucket has all that took longer.
-	static constexpr std::array<Solace::int64, 18> Bounds{10,	  25,	  50,	  100,	   250,		500,
-														  1000,	  2500,	  5000,	  10000,   25000,	50000,
-														  100000, 250000, 500000, 1000000, 2500000, 10000000};
+	static constexpr std::array<Solace::int64, 20> Bounds{
+		10,	   25,	  50,	 100,	 250,	 500,	 1000,	  2500,	   5000,	 10000,
+		25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 10000000, 30000000, 60000000};
 
 	void add(Duration duration) noexcept {
 		// Round up, or 10.5 us would be in the bucket of those that took 10 us at most
@@ -145,6 +145,7 @@ public:
 	Counter										 bytesRead{};
 	Counter										 bytesWritten{};
 	Histogram									 handshakes{};
+	Histogram									 receiving{};  //!< Of requests that did not arrive at once
 	Histogram									 waitForThread{};
 	Histogram									 waitForMemory{};  //!< Of requests that had to wait
 	Histogram									 sending{};
