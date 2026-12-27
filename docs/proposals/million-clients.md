@@ -1,7 +1,9 @@
 # Proposal: a server for a million clients
 
-**Status:** proposed on 27 December 2026. Nothing of it is built. The parts with the most risk were tried with throwaway
-code on the same day, see [What was tried](#what-was-tried). 8 shards did 6 times the work of one.
+**Status:** proposed on 27 December 2026. The parts with the most risk were tried with throwaway code on the same day, see
+[What was tried](#what-was-tried). Of the first step, [TLS is built](#after-step-2): a client takes 27 KiB instead of 61,
+and a Raspberry Pi 5 with 8 GiB holds 241,000 clients instead of 100,000. The throwaway server held
+[1,000,000 on the same Pi](#a-million-clients-on-a-raspberry-pi).
 
 The question: knowing what the [load tests](../load-test-monitoring.md) taught us, how would we design the service anew for
 1,000,000 connected and active clients? libapsio and libkasofs exist for apsiod, so any of their code can be replaced.
@@ -290,10 +292,93 @@ whatever the number of shards. That core was 100% busy, and the card dropped abo
 card with several queues. Linux can also divide the packets among cores itself (`rps_cpus`), which only an administrator
 can set. It was not tried.
 
+### A million clients on a Raspberry Pi
+
+On 28 December 2026 the same throwaway server ran on a Raspberry Pi 5 with 8 GiB and 1 Gb/s, as two processes with two
+shards each. The clients were on four other computers. Each had a certificate, TLS 1.3, and one of four files open. Nobody
+had changed a setting of the Pi, and nothing ran as root.
+
+| | |
+| --- | --- |
+| Connected | **1,000,000 of 1,000,000,** none failed, in 8.6 minutes |
+| Memory | **3.4 KiB for each client,** all included: 3.3 GiB, and 3.9 GiB were left |
+| 20,000 `getattr`/s from all of them | Half in 0.71 ms, 99% in 1.4 ms. 0.6 of the 4 cores were busy |
+| 50,000 `getattr`/s from all of them | Half in 0.66 ms, 99% in 1.4 ms. 1.2 cores |
+| As many as possible, from 4,000 of them | 121,000/s. One core was full with packets from the network card |
+| After that, and 20 s of silence | All 1,000,000 still connected |
+
+- **It is not apsiod.** It can not read, write or lock, has no deadlines, and knows one user. It shows that TLS, the
+  kernel and the hardware allow a million clients on such a computer, and how much room the rest may take: about 3 KiB
+  for each client.
+- **File descriptors ended the first try,** at 524,000 clients. That is 524,288 for each process, and each client had its
+  own descriptor for a file that others had open too. With one for all who read the same file, as in
+  [NGINX](#compared-with-nginx), it worked.
+- **Letting them in takes longest:** 2,700/s until the slowest computer with clients had no processor time left.
+- **The clients had to change too.** With OpenSSL each took 38 KiB, so the test program now has records of its own.
+
+### After step 2
+
+apsiod with the TLS of [libapsio's plan](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/reactor-session-tls.md),
+28 December 2026. It still has one thread for all clients, and Asio. No settings of the computers were changed, and nothing
+ran as root, so 524,288 descriptors were the limit. The mixed work reads, writes, opens and creates files, from 4 to 256 KiB.
+
+| | i7-14700, 15 GiB | Raspberry Pi 5, 8 GiB |
+| --- | --- | --- |
+| **Most clients held** | 240,000, more were not tried | **241,112,** then the memory guard refused more |
+| Before | 193,503 | 100,462 |
+| Memory for each client, idle, all included | 26.7 KiB | 26.5 KiB at 100,000, 29.5 KiB at 241,000 |
+| New clients | 2,600/s | 740/s |
+| `getattr` from all of them | 24,000/s, half in 0.66 ms, 99% in 1.5 ms | 12,000/s, half in 0.79 ms, 99% in 15 ms |
+| The server's thread meanwhile | 21% busy | 30% busy |
+| Mixed work, as fast as possible | 165,000 clients: **14 were lost** | 100,000 clients: 16,647 were closed for lack of memory. Before, 86,000 |
+
+- **More than 200,000 clients that are served are possible today on both.** What is served at that number are small requests
+  and reads. Three things limit more work:
+- **File descriptors.** A client that works on a file of its own takes four: its connection, the file it reads, and two for
+  its own. So on the i7 some requests of 165,000 clients failed with `EMFILE` or `EIO`. No session ended for that reason.
+- **The disk of the Pi,** an SD card. After 12 s of mixed work it took more than two minutes to write what it had. Requests
+  waited for it for up to 70 s, while the server's thread had nothing to do.
+- **Memory for the files.** With 241,000 clients, 400 MiB were left on the Pi, so files were read from the card again and
+  again. Half of the reads of 4 KiB took longer than 1.9 s.
+- **At the start of the mixed work,** all clients of the i7 sent at once, and 100,000 to 500,000 packets were sent again.
+  Some requests waited for more than a minute for that. It is TCP's doubled waiting time, and not the server.
+- **A mistake of ours showed up here:** each session counted 16.6 KiB for a record that arrives in parts. Few have one, so
+  clients would have been refused at 166,000 on the Pi with memory to spare. It is only counted when it is needed now.
+
+### Compared with NGINX
+
+NGINX is the usual example of a server with very many connections. We compared the design. We did not measure NGINX.
+
+**What we do in the same way,** or plan to: an event loop for each core that shares nothing (`worker_processes`), a
+listening socket for each of them (`reuseport`), buffers only while there is a request, timers that are not moved for each
+byte, threads for slow disks, and files that go out without copies.
+
+**What we can still learn:**
+
+| NGINX | For us |
+| --- | --- |
+| **`open_file_cache`:** connections share the descriptors of files | The most useful one. It is what made a million possible above. We can share those that are only read, as locks belong to a descriptor |
+| **Idle connections are closed** when there is no room for new ones | We close the newest. An idle HTTP client loses nothing, but a 9P client loses its open files and locks. Clients without either could go first |
+| **A new version takes over the listening sockets,** and the old one serves its clients until they leave | Our clients stay for days. But with our own TLS we can do more: a gateway passes whole connections on already, and a session could go the same way |
+| **`sendfile_max_chunk`:** nobody keeps a worker busy for long | We have it for large answers. The shard needs the same limit for each turn |
+
+**About the numbers that one reads:**
+
+- **"2 to 4 KiB for each connection"** is for idle connections without TLS. NGINX says itself that 10,000 of them take
+  [2.5 MB](https://nginx.org/en/), which are 250 bytes each. The kernel's part comes on top, 3 to 4 KiB in our tests. The
+  throwaway server is in that range, with TLS and an open file. apsiod is at 27 KiB, and at 10 or less after step 3.
+- **With TLS it is more.** NGINX keeps OpenSSL's connection. In our own server, that took 33 KiB for each client.
+- **Ephemeral ports do not limit a server.** All its connections have the same port on its side. They limit whoever
+  connects: about 28,000 for each address of a client and each port of the server. So a test needs several computers or
+  ports, and a proxy needs many for the servers behind it. Our gateway uses Unix sockets there, so it needs none, and then
+  hands the connection over.
+- **"200,000 when it serves files":** in the same range as what apsiod holds today, but the figures that we found do not say
+  what each client does. So this is no claim to be faster.
+
 ### Not tried
 
-Reading and writing, opening files on a slow disk, locks and news between shards, a limit for handshakes in a storm,
-lost packets, and a network card with several queues.
+With the throwaway server: reading and writing, opening files on a slow disk, locks and news between shards, a limit for
+handshakes in a storm, lost packets, and a network card with several queues.
 
 ## Open decisions
 
@@ -305,10 +390,11 @@ lost packets, and a network card with several queues.
 
 ## Steps
 
-1. **Session, Reactor and TLS.** They belong together, and every server gains, also a Raspberry Pi. There is a
-   [detailed plan](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/reactor-session-tls.md).
-2. **A limit for handshakes.** It is part of that plan now.
-3. **Shards for connections, with one thread for files.** Over a real network, this needs a card with several queues.
-4. **Sessions that can be passed on,** and several processes.
-5. **If measurements ask for it:** io_uring in place of `epoll`, and files divided among the shards.
+1. **Session, Reactor and TLS.** They belong together, and every server gains, also a Raspberry Pi. TLS is built. There
+   is a [detailed plan](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/reactor-session-tls.md).
+2. **Shared descriptors for files that are only read.** Without them, descriptors are the limit before memory.
+3. **A limit for handshakes.** It is part of that plan now.
+4. **Shards for connections, with one thread for files.** Over a real network, this needs a card with several queues.
+5. **Sessions that can be passed on,** and several processes.
+6. **If measurements ask for it:** io_uring in place of `epoll`, and files divided among the shards.
 

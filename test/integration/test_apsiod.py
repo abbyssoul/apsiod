@@ -705,10 +705,6 @@ class GatewayTest(DaemonTestCase):
         self.listening.listen()
         os.chmod(self.socket, 0o777)
 
-    def hands_over(self):
-        """Whether the gateway passes connections themselves. That needs TLS in the kernel."""
-        return os.path.exists("/sys/module/tls")
-
     def user_settings(self, **changes):
         return self.local_settings(**{"listen": "systemd", "auth": "gateway", "gateway_user": USER.pw_name, **changes})
 
@@ -731,7 +727,7 @@ class GatewayTest(DaemonTestCase):
             with self.subTest(certificate):
                 self.assertRaises((OSError, EOFError), self.connect_tls, certificate)
         self.wait_for_log(gateway, "user 'nobody' has no server")
-        self.wait_for_log(gateway, "was handed over" if self.hands_over() else "Forwarding user")
+        self.wait_for_log(gateway, "was handed over")
         self.stop(user)
         self.assertTrue(os.path.exists(self.socket))
         self.stop(gateway)
@@ -786,11 +782,8 @@ class GatewayTest(DaemonTestCase):
         self.assertIn("systemd has to pass one socket", result.stderr)
 
 
-class CopyingGatewayTest(GatewayTest):
-    """The same, but the gateway copies everything, as without TLS in the kernel."""
-
-    def hands_over(self):
-        return False
+class GatewayWithoutKernelTest(GatewayTest):
+    """The same, but the kernel is not to encrypt. Connections are handed over all the same."""
 
     def gateway_settings(self, **changes):
         return super().gateway_settings(tls_kernel="no", **changes)

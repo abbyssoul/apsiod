@@ -75,7 +75,7 @@ public:
 	static constexpr size_t FewClients = 64;
 
 	/// Least that the system gets back for a client. Too low is safe: more are closed next time, if it is needed.
-	static constexpr Solace::uint64 SizeOfClient = 64 * 1024;
+	static constexpr Solace::uint64 SizeOfClient = 24 * 1024;
 
 	/// Most clients to close at once: others wait meanwhile.
 	static constexpr size_t MaxAtOnce = 500;

@@ -64,8 +64,8 @@ Be a gateway: instead of serving files, pass the connection of each user to the
 Unix socket in
 .I directory
 that has the name of the user.
-With TLS in the kernel, the daemon at that socket gets the connection itself.
-Otherwise the gateway stays in between, and copies.
+The daemon at that socket gets the connection itself.
+If it does not support that, the gateway stays in between, and copies.
 This can not be used with
 .BR share ,
 and only with
@@ -154,12 +154,13 @@ All files are absolute paths.
 .SH ENCRYPTION
 .TP
 .BR tls-kernel: " yes" | no
-Whether the kernel may encrypt and decrypt, instead of OpenSSL, by default yes.
+Whether the kernel may encrypt what is sent, instead of the daemon, by default
+yes.
 It does so if its module
 .B tls
-is loaded, which the services take care of, and if OpenSSL was built for it.
-Then large reads go from the disk to the network without a copy, and a gateway
-hands connections over instead of copying what they carry.
+is loaded, which the services take care of.
+Then large reads go from the disk to the network without a copy.
+What arrives is always decrypted by the daemon.
 The log tells for each connection who encrypts.
 .SH LIMITS
 .TP
@@ -169,8 +170,8 @@ Most connections to one endpoint at a time, from 1 to 65535, by default 32.
 .BI memory-mib: " number"
 Most memory for clients and their messages, for all connections together, from
 16 to 1048576 MiB, by default 256.
-A client that has one request at a time takes about 76 KiB with TLS, so the
-default is enough for about 3000 of them.
+A client that has one request at a time takes up to 42 KiB, so the default is
+enough for about 5000 of them.
 Each further request that it has in progress takes up to 16 KiB, and it keeps
 that.
 Clients can take up to seven eighths of the limit, then new ones are refused.
