@@ -24,6 +24,9 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 using namespace Solace;
 using namespace apsiod;
@@ -159,4 +162,36 @@ MemoryGuard::decide(uint64 available, size_t clients) noexcept {
 	}
 
 	return decision;
+}
+
+
+bool
+HeapTrimmer::begin(Clock::time_point now) noexcept {
+	if (_isBusy.exchange(true, std::memory_order_acquire)) {
+		return false;
+	}
+	if (now < _next) {
+		cancel();
+		return false;
+	}
+
+	return true;
+}
+
+
+void
+HeapTrimmer::run() noexcept {
+	auto const start = Clock::now();
+#ifdef __GLIBC__
+	::malloc_trim(0);
+#endif
+	auto const end = Clock::now();
+	_next		   = end + pauseAfter(end - start);
+	_isBusy.store(false, std::memory_order_release);
+}
+
+
+HeapTrimmer::Clock::duration
+HeapTrimmer::pauseAfter(Clock::duration run) noexcept {
+	return std::max<Clock::duration>(MinPause, run * PausePerRun);
 }

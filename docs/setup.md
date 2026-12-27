@@ -171,6 +171,8 @@ computer has left, and the limits of its service, such as `MemoryMax`:
 - With less than one and a half times `reserve-mib`, it refuses new clients, until there is twice as much.
 - With less than `reserve-mib`, it closes the connections of the newest clients of each endpoint, about 500 at a time.
   It stops when there is enough memory, or only 64 clients are left.
+- As long as it refuses clients, it gives memory that is no longer used back to the system, at most once a second and
+  for less than 5% of the time. Others can wait for that: up to 0.2 s were seen, while it returned 1.6 GB.
 
 By default, `reserve-mib` is a tenth of the memory. The log says when this begins and ends:
 

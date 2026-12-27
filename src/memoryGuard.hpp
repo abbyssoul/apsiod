@@ -22,6 +22,7 @@
 #include <solace/optional.hpp>
 #include <solace/types.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -103,6 +104,40 @@ public:
 private:
 	Solace::uint64 _reserve;
 	bool		   _isRefusing{false};
+};
+
+
+/**
+ * Gives memory that was freed back to the system. The C library keeps most of it for later, so without this, closing
+ * clients hardly helps the system, and new ones are refused long after there would be room for them.
+ *
+ * This takes time, and other threads that need memory can wait for it. So there is one run at a time, and a pause.
+ */
+class HeapTrimmer {
+public:
+	using Clock = std::chrono::steady_clock;
+
+	/// Least time from the end of one run to the next.
+	static constexpr std::chrono::seconds MinPause{1};
+
+	/// The pause is at least this many times as long as the run before it, so runs take less than 5% of the time.
+	static constexpr int PausePerRun = 20;
+
+	/// Ask to run now. @return True if the caller has to call `run` or `cancel` next, on any thread.
+	bool begin(Clock::time_point now) noexcept;
+
+	/// Give memory back, and allow the next run after a pause.
+	void run() noexcept;
+
+	/// The run that was allowed does not take place.
+	void cancel() noexcept { _isBusy.store(false, std::memory_order_release); }
+
+	/// How long to wait after a run.
+	static Clock::duration pauseAfter(Clock::duration run) noexcept;
+
+private:
+	std::atomic<bool> _isBusy{false};
+	Clock::time_point _next{};  //!< Belongs to whoever has set _isBusy
 };
 
 }  // namespace apsiod

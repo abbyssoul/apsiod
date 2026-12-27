@@ -17,9 +17,12 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include <unistd.h>
 
@@ -141,4 +144,55 @@ TEST(TestMemoryGuard, reserveDependsOnTheComputer) {
 	EXPECT_EQ(128 * MiB, MemoryGuard::defaultReserve(1024 * MiB));
 	EXPECT_EQ(800 * MiB, MemoryGuard::defaultReserve(8000 * MiB));
 	EXPECT_EQ(2048 * MiB, MemoryGuard::defaultReserve(256 * 1024 * MiB));
+}
+
+
+TEST(TestHeapTrimmer, runsOneAtATimeAndThenPauses) {
+	auto	   trimmer = HeapTrimmer{};
+	auto const start   = HeapTrimmer::Clock::now();
+	ASSERT_TRUE(trimmer.begin(start));
+	EXPECT_FALSE(trimmer.begin(start + std::chrono::hours{1}));	 // The first has not run yet
+
+	trimmer.cancel();
+	ASSERT_TRUE(trimmer.begin(start));
+	trimmer.run();
+	EXPECT_FALSE(trimmer.begin(start + HeapTrimmer::MinPause / 2));
+	EXPECT_TRUE(trimmer.begin(start + std::chrono::hours{1}));
+}
+
+
+TEST(TestHeapTrimmer, pausesLongerIfItIsSlow) {
+	using std::chrono::milliseconds;
+	EXPECT_EQ(HeapTrimmer::MinPause, HeapTrimmer::pauseAfter(milliseconds{0}));
+	EXPECT_EQ(HeapTrimmer::MinPause, HeapTrimmer::pauseAfter(milliseconds{10}));
+	EXPECT_EQ(milliseconds{4000}, HeapTrimmer::pauseAfter(milliseconds{200}));
+}
+
+
+TEST(TestHeapTrimmer, givesFreedMemoryBack) {
+#if !defined(__GLIBC__) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+	GTEST_SKIP() << "Another allocator";
+#else
+	auto const residentSize = []() {
+		auto   file = std::ifstream{"/proc/self/statm"};
+		size_t all = 0, resident = 0;
+		file >> all >> resident;
+		return resident * static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+	};
+
+	// Like clients: many small blocks, and one after them that stays, so that the C library can not shrink the heap
+	auto blocks = std::vector<std::unique_ptr<std::string>>(size_t{64} * 1024);
+	for (auto& block : blocks) {
+		block = std::make_unique<std::string>(1024, 'x');
+	}
+	auto const last = std::make_unique<std::string>(1024, 'x');
+	blocks.clear();
+	auto const before = residentSize();
+	ASSERT_LT(64 * MiB, before);  // This is why it is needed
+
+	auto trimmer = HeapTrimmer{};
+	ASSERT_TRUE(trimmer.begin(HeapTrimmer::Clock::now()));
+	trimmer.run();
+	EXPECT_GT(before, residentSize() + 32 * MiB);
+#endif
 }

@@ -510,6 +510,10 @@ Daemon::guardMemory() noexcept {
 			_closedClients += listener->shedClients(ofEach);
 		}
 	}
+	if (_isShortOfMemory) {
+		returnMemory();
+	}
+
 	auto const now = std::chrono::steady_clock::now();
 	if (_closedClients > 0 && now - _loggedClosedAt >= std::chrono::seconds{1}) {
 		_log.warning("Closed the connections of {} clients to get memory back. {} MiB were left, {} clients are",
@@ -518,6 +522,25 @@ Daemon::guardMemory() noexcept {
 	}
 
 	guardMemoryAfter(decision.nextLook);
+}
+
+
+void
+Daemon::returnMemory() noexcept {
+	if (!_trimmer.begin(HeapTrimmer::Clock::now())) {
+		return;
+	}
+	if (!_fileThreads) {
+		_trimmer.run();
+		return;
+	}
+
+	try {  // Only one waits at a time, and Asio is done with the storage before it calls the handler
+		asio::post(*_fileThreads, asio::bind_allocator(ReservedFor<std::byte>{_trimmerStorage},
+													   [this]() noexcept { _trimmer.run(); }));
+	} catch (std::exception const&) {  // Try again next time
+		_trimmer.cancel();
+	}
 }
 
 

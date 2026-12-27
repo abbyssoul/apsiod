@@ -105,6 +105,9 @@ private:
 	void guardMemory() noexcept;
 	void guardMemoryAfter(std::chrono::milliseconds delay) noexcept;
 
+	/// Give memory that was freed back to the system, on a thread for files if there are any.
+	void returnMemory() noexcept;
+
 	// apsio::Observer interface
 	void onSessionAccepted(Solace::DialString endpoint, std::shared_ptr<apsio::Session> session) override;
 	void onSessionTerminated(std::shared_ptr<apsio::Session> session) override;
@@ -123,6 +126,8 @@ private:
 	Solace::MemoryManager			_memory;
 	asio::io_context				_iocontext;
 	std::atomic<bool>				_hasFileThreads{false};  //!< Files are closed until the end, so also without threads
+	HeapTrimmer						_trimmer;
+	alignas(std::max_align_t) std::array<std::byte, 256> _trimmerStorage{};	 //!< For its work on a thread
 	kasofs::Vfs						_vfs;
 	std::optional<asio::thread_pool> _fileThreads;  //!< They wait for disks
 	std::optional<asio::thread_pool> _sendThreads;  //!< They send and encrypt what is large
