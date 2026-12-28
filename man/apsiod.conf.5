@@ -154,14 +154,14 @@ All files are absolute paths.
 .SH ENCRYPTION
 .TP
 .BR tls-kernel: " yes" | no
-Whether the kernel may encrypt what is sent, instead of the daemon, by default
-yes.
-It does so if its module
+Whether the kernel may encrypt what is sent to clients that read large files,
+instead of the daemon, by default yes.
+It does so from the first answer of 128 KiB on, if its module
 .B tls
 is loaded, which the services take care of.
 Then large reads go from the disk to the network without a copy.
 What arrives is always decrypted by the daemon.
-The log tells for each connection who encrypts.
+The log tells when the kernel begins.
 .SH LIMITS
 .TP
 .BI max-clients: " number"
@@ -175,6 +175,10 @@ enough for about 5000 of them.
 Each further request that it has in progress takes up to 16 KiB, and it keeps
 that.
 Clients can take up to seven eighths of the limit, then new ones are refused.
+A TLS handshake takes 72 KiB until it is done.
+All of them can take up to a sixteenth of the limit, so with the default 227 go on
+at the same time.
+Others wait, and clients that do not go on with theirs are closed then.
 Open files, and data that the kernel has not sent yet, or that has not arrived
 whole, are not counted.
 With very many clients that write at the same time, that can be several GiB.
@@ -205,7 +209,7 @@ With 0, a slow disk delays every client.
 .TP
 .BI send-threads: " number"
 Threads that send large responses, from 0 to 256, by default 0.
-With TLS this includes to encrypt them, if the kernel does that (see
+With TLS this includes to encrypt them, whether the kernel does that or not (see
 .BR tls-kernel ).
 Then several processors share the work of many clients that read large files, and
 small requests do not wait for it.

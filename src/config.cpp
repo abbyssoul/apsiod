@@ -416,11 +416,6 @@ findMismatch(Config const& config) noexcept {
 		return Problem{.key = "gateway-user", .reason = "it and 'auth: gateway' need each other"};
 	}
 
-	if (hasTls && !hasUnix && config.usesKernelTls && !*config.usesKernelTls && config.sendThreads
-		&& *config.sendThreads > 0) {
-		return Problem{.key = "send-threads", .reason = "it has no effect with 'tls-kernel: no'"};
-	}
-
 	if (hasTls) {
 		return findMismatch(config.tls);
 	}

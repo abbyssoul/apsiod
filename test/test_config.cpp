@@ -449,9 +449,6 @@ TEST(TestConfig, threadsWithoutEffectAreAnError) {
 				  problemOf(gateway + key + ": 2\n"));
 	}
 
-	auto const tlsOnly =
-		without(without(kValid, "listen: unix"), "auth") + "auth: certificate\ntls-kernel: no\nsend-threads: ";
-	EXPECT_EQ("'send-threads': it has no effect with 'tls-kernel: no'", problemOf(tlsOnly + "2\n"));
-	EXPECT_EQ("none", problemOf(tlsOnly + "0\n"));
-	EXPECT_EQ("none", problemOf(std::string{kValid} + "tls-kernel: no\nsend-threads: 2\n"));  // For the Unix socket
+	// They encrypt, whether the kernel does it for them or not
+	EXPECT_EQ("none", problemOf(std::string{kValid} + "tls-kernel: no\nsend-threads: 2\n"));
 }
