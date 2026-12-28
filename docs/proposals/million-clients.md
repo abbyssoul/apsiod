@@ -32,7 +32,7 @@ From the runs with up to 1,000,000 clients on 27 December 2026, on a computer wi
 | Small requests | 7 µs of the server's thread, 13 µs of the computer | With 100,000 clients. One request a second from each of a million takes 13 such cores |
 | Network | about 320 bytes for the answer to a `getattr` | 2.6 Gb/s at one request a second each, without any data of files |
 | Handshakes | 2,900/s on one thread | All need 6 minutes to come back |
-| File descriptors | 2 when idle with an open file, 4 when active | 2 to 4 million. The units allow 524,288 |
+| File descriptors | 2 when idle with an open file, 4 when active | 2 to 4 million. The units allow 524,288. [Fewer since](#shared-descriptors) |
 | Clients for one listener | 65,535, as `max-clients` has 16 bits | |
 | All write at once | A waiting packet can hold 32 KiB with some network cards | Up to 31 GiB that no counter shows |
 
@@ -345,6 +345,28 @@ ran as root, so 524,288 descriptors were the limit. The mixed work reads, writes
 - **A mistake of ours showed up here:** each session counted 16.6 KiB for a record that arrives in parts. Few have one, so
   clients would have been refused at 166,000 on the Pi with memory to spare. It is only counted when it is needed now.
 
+### Shared descriptors
+
+Built on 28 December 2026, in libkasofs. Whoever only reads a file gets the descriptor that others have for it.
+5,000 clients on one computer, each with one of 4 large files open. The mixed work is that of the tests above:
+
+| Descriptors of the server | Before | Now |
+| --- | --- | --- |
+| Idle | 10,024 | 5,088 |
+| Mixed work, at most | 20,180 | 15,254 |
+| To open a file that others have open | 1.9 to 2.8 µs | 1.4 µs |
+
+- **An idle client takes one now, its connection.** So 524,288 are enough for about 500,000 of them, and no longer for
+  250,000. This was not tried with that many. A million in one process needs a higher `LimitNOFILE`, and Linux allows
+  1,048,576 (`fs.nr_open`) unless that is raised too.
+- **One for each file would be a mistake,** although it was enough for the throwaway server. The kernel notes for each
+  descriptor how far it was read, to read ahead. When four clients read different parts of one file in pieces of 4 KiB, they
+  got 50 instead of 72 MB/s from the SD card of the Pi, and 1.6 instead of 3.1 GB/s from an SSD. So only files of up to
+  128 KiB have a single one. Larger ones have up to 16.
+- **Permissions are still checked** each time a file is opened. NGINX does not do that while a file is in its cache.
+- **Files that are written are not shared.** A client with a file of its own still takes two for it. The node could do
+  without its own while the file is open, which would save one of them.
+
 ### Compared with NGINX
 
 NGINX is the usual example of a server with very many connections. We compared the design. We did not measure NGINX.
@@ -357,7 +379,7 @@ byte, threads for slow disks, and files that go out without copies.
 
 | NGINX | For us |
 | --- | --- |
-| **`open_file_cache`:** connections share the descriptors of files | The most useful one. It is what made a million possible above. We can share those that are only read, as locks belong to a descriptor |
+| **`open_file_cache`:** connections share the descriptors of files | The most useful one. It is what made a million possible above. [Built](#shared-descriptors) for files that are only read |
 | **Idle connections are closed** when there is no room for new ones | We close the newest. An idle HTTP client loses nothing, but a 9P client loses its open files and locks. Clients without either could go first |
 | **A new version takes over the listening sockets,** and the old one serves its clients until they leave | Our clients stay for days. But with our own TLS we can do more: a gateway passes whole connections on already, and a session could go the same way |
 | **`sendfile_max_chunk`:** nobody keeps a worker busy for long | We have it for large answers. The shard needs the same limit for each turn |
@@ -392,7 +414,7 @@ handshakes in a storm, lost packets, and a network card with several queues.
 
 1. **Session, Reactor and TLS.** They belong together, and every server gains, also a Raspberry Pi. TLS is built. There
    is a [detailed plan](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/reactor-session-tls.md).
-2. **Shared descriptors for files that are only read.** Without them, descriptors are the limit before memory.
+2. **Shared descriptors for files that are only read.** [Built](#shared-descriptors).
 3. **A limit for handshakes.** It is part of that plan now.
 4. **Shards for connections, with one thread for files.** Over a real network, this needs a card with several queues.
 5. **Sessions that can be passed on,** and several processes.
