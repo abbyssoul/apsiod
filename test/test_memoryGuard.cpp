@@ -26,6 +26,15 @@
 
 #include <unistd.h>
 
+// Clang tells of sanitizers in another way than GCC
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define APSIOD_HAS_OTHER_HEAP
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define APSIOD_HAS_OTHER_HEAP
+#endif
+#endif
+
 using namespace apsiod;
 
 namespace {
@@ -170,7 +179,7 @@ TEST(TestHeapTrimmer, pausesLongerIfItIsSlow) {
 
 
 TEST(TestHeapTrimmer, givesFreedMemoryBack) {
-#if !defined(__GLIBC__) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#if !defined(__GLIBC__) || defined(APSIOD_HAS_OTHER_HEAP)
 	GTEST_SKIP() << "Another allocator";
 #else
 	auto const residentSize = []() {
