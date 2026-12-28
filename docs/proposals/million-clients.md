@@ -1,9 +1,9 @@
 # Proposal: a server for a million clients
 
 **Status:** proposed on 27 December 2026. The parts with the most risk were tried with throwaway code on the same day, see
-[What was tried](#what-was-tried). Of the first step, [TLS is built](#after-step-2): a client takes 27 KiB instead of 61,
-and a Raspberry Pi 5 with 8 GiB holds 241,000 clients instead of 100,000. The throwaway server held
-[1,000,000 on the same Pi](#a-million-clients-on-a-raspberry-pi).
+[What was tried](#what-was-tried). The first step [is built](#after-step-3): a client takes 5 to 7 KiB instead of 61, and a
+Raspberry Pi 5 with 8 GiB holds 500,000 clients instead of 100,000. File descriptors are the limit now, and not memory. The
+throwaway server held [1,000,000 on the same Pi](#a-million-clients-on-a-raspberry-pi).
 
 The question: knowing what the [load tests](../load-test-monitoring.md) taught us, how would we design the service anew for
 1,000,000 connected and active clients? libapsio and libkasofs exist for apsiod, so any of their code can be replaced.
@@ -345,6 +345,32 @@ ran as root, so 524,288 descriptors were the limit. The mixed work reads, writes
 - **A mistake of ours showed up here:** each session counted 16.6 KiB for a record that arrives in parts. Few have one, so
   clients would have been refused at 166,000 on the Pi with memory to spare. It is only counted when it is needed now.
 
+### After step 3
+
+The new session, shard and Reactor of libapsio, 28 December 2026, on the Raspberry Pi 5 with 8 GiB. Still one thread for all
+clients, no root, and no changed settings. Four computers were the clients, over 1 Gb/s:
+
+| | After step 2 | Now |
+| --- | --- | --- |
+| **Clients held** | 241,112, then memory ran out | **500,000 of 500,000,** none failed, with 4.7 GiB left |
+| Memory for each client, idle, all included | 29.5 KiB | **5.3 KiB,** of which 2.2 KiB in the process |
+| New clients | 740/s | 755/s |
+| `getattr` from all of them | 12,000/s, half in 0.79 ms, 99% in 15 ms | 25,000/s, half in 0.84 ms, 99% in 29 ms |
+| The server's thread meanwhile | 30% busy | 48% busy |
+| Reading 4 KiB, by all of them | 3,800/s, half in 1.9 s | 10,000/s, half in 0.89 ms, 99% in 15 ms |
+| `getattr` as fast as possible, from 1,024 of them | | 63,500/s, half in 14 ms |
+
+- **Reads are fast now** because the memory that sessions do not take holds the files.
+- **By memory, a million would fit:** 5.3 GiB of 7.4. It needs a higher `LimitNOFILE`, which only the administrator can set,
+  and 16 listeners, as each takes at most 65,535 clients. This was not tried.
+- **Writing is still limited by descriptors.** A client that writes a file of its own needs two more. With 500,000 clients,
+  only about 24,000 descriptors were left. When all of them wanted to write, 455,000 requests got `EMFILE`, as they should,
+  and no client was closed.
+- **The same moment showed a limit of the kernel.** 190,000 clients had sent something at once, TCP used 1.4 GiB, more than
+  `tcp_mem` allows, and Linux dropped requests. 33,000 waited for TCP to send them again, for minutes, as it doubles its wait
+  each time. The server had nothing to do meanwhile. We compared both ends: each missing answer belonged to a request that had
+  never arrived. A higher `tcp_mem` or a limit for clients at work would help.
+
 ### Shared descriptors
 
 Built on 28 December 2026, in libkasofs. Whoever only reads a file gets the descriptor that others have for it.
@@ -356,8 +382,8 @@ Built on 28 December 2026, in libkasofs. Whoever only reads a file gets the desc
 | Mixed work, at most | 20,180 | 15,254 |
 | To open a file that others have open | 1.9 to 2.8 µs | 1.4 µs |
 
-- **An idle client takes one now, its connection.** So 524,288 are enough for about 500,000 of them, and no longer for
-  250,000. This was not tried with that many. A million in one process needs a higher `LimitNOFILE`, and Linux allows
+- **An idle client takes one now, its connection.** So 524,288 are enough for 500,000 of them, and no longer for
+  250,000, as was [seen](#after-step-3). A million in one process needs a higher `LimitNOFILE`, and Linux allows
   1,048,576 (`fs.nr_open`) unless that is raised too.
 - **One for each file would be a mistake,** although it was enough for the throwaway server. The kernel notes for each
   descriptor how far it was read, to read ahead. When four clients read different parts of one file in pieces of 4 KiB, they
@@ -388,7 +414,7 @@ byte, threads for slow disks, and files that go out without copies.
 
 - **"2 to 4 KiB for each connection"** is for idle connections without TLS. NGINX says itself that 10,000 of them take
   [2.5 MB](https://nginx.org/en/), which are 250 bytes each. The kernel's part comes on top, 3 to 4 KiB in our tests. The
-  throwaway server is in that range, with TLS and an open file. apsiod is at 27 KiB, and at 10 or less after step 3.
+  throwaway server is in that range, with TLS and an open file. apsiod was at 27 KiB, and is at 5 to 7 now.
 - **With TLS it is more.** NGINX keeps OpenSSL's connection. In our own server, that took 33 KiB for each client.
 - **Ephemeral ports do not limit a server.** All its connections have the same port on its side. They limit whoever
   connects: about 28,000 for each address of a client and each port of the server. So a test needs several computers or
@@ -412,7 +438,7 @@ handshakes in a storm, lost packets, and a network card with several queues.
 
 ## Steps
 
-1. **Session, Reactor and TLS.** They belong together, and every server gains, also a Raspberry Pi. TLS is built. There
+1. **Session, Reactor and TLS.** They belong together, and every server gains, also a Raspberry Pi. [Built](#after-step-3). There
    is a [detailed plan](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/reactor-session-tls.md).
 2. **Shared descriptors for files that are only read.** [Built](#shared-descriptors).
 3. **A limit for handshakes.** It is part of that plan now.
