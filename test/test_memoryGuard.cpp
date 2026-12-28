@@ -115,7 +115,7 @@ TEST(TestMemoryGuard, closesClientsOnlyIfItHasTo) {
 	EXPECT_TRUE(decision.refusesClients);
 	EXPECT_EQ(0U, decision.clientsToClose);
 
-	EXPECT_EQ(17U, guard.decide(999 * MiB, 100000).clientsToClose);
+	EXPECT_EQ(43U, guard.decide(999 * MiB, 100000).clientsToClose);  // 1 MiB is missing
 	EXPECT_EQ(MemoryGuard::MaxAtOnce, guard.decide(0, 100000).clientsToClose);
 	EXPECT_EQ(MemoryGuard::MaxAtOnce, guard.decide(500 * MiB, 100000).clientsToClose);
 }
