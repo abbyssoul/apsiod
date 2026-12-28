@@ -26,27 +26,21 @@
 #include "log.hpp"
 #include "memoryGuard.hpp"
 #include "metrics.hpp"
+#include "signals.hpp"
 #include "telemetry.hpp"
+#include "threadPool.hpp"
 
 #include <apsio/server.hpp>
 
 #include <kasofs/vfs.hpp>
 #include <solace/memoryManager.hpp>
 
-#include <asio/io_context.hpp>
-#include <asio/signal_set.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio/thread_pool.hpp>
-
 #include <atomic>
-#include <array>
 #include <chrono>
-#include <cstddef>  // std::byte
 #include <memory>
 #include <optional>
+#include <semaphore>
 #include <string>
-#include <unordered_set>
-#include <vector>
 
 
 namespace apsiod {
@@ -58,8 +52,11 @@ namespace apsiod {
  * Or a gateway: it verifies the certificates of all users, and passes each connection to the daemon of its user.
  *
  * What goes wrong is logged, along with the error that is returned.
+ *
+ * The thread that calls run is that of the server, and does nothing else. Another one waits for signals, and for the time
+ * to look at the memory. Whatever it wants of the server, it has the first one do.
  */
-class Daemon final : private apsio::Observer {
+class Daemon final {
 private:
 	struct PassKey {
 		explicit PassKey() = default;
@@ -83,7 +80,7 @@ public:
 
 	Daemon(PassKey, Config const& config, Log& log, User user, Solace::Optional<Solace::uint32> gatewayUid, Mode mode);
 
-	~Daemon() override;
+	~Daemon();
 
 	Daemon(Daemon const&)			  = delete;
 	Daemon& operator= (Daemon const&) = delete;
@@ -92,26 +89,39 @@ public:
 	void run();
 
 private:
+	apsio::Result<void> makeServer();
 	apsio::Result<void> share(Share const& share);
 	apsio::Result<void> listen(Config const& config, Solace::DialString const& endpoint,
 							   Solace::Optional<int> inheritedSocket = Solace::none);
 	apsio::Result<void> listenOnSystemdSocket(Config const& config);
-	void				reload();
-	void				waitForReload();
-	void				terminate();
 	void				closeLater(int descriptor) noexcept;
 
-	/// Look how much memory the system has left, close clients if it is too little, and look again later.
-	void guardMemory() noexcept;
-	void guardMemoryAfter(std::chrono::milliseconds delay) noexcept;
+	/// Wait for signals, and look after the memory of the system, until the server has to stop.
+	void control(Signals const& signals) noexcept;
+
+	/// Have the server's thread do something, and wait for that. It can take long if that thread has much to do.
+	template <typename Function>
+	void onServer(Function&& function) noexcept;
+
+	/// Read the certificates again.
+	void reload() noexcept;
+
+	/// Look how much memory the system has left, and close clients if it is too little. On the server's thread.
+	/// @return How long to wait before the next time. None if the system does not tell.
+	Solace::Optional<std::chrono::milliseconds> guardMemory() noexcept;
 
 	/// Give memory that was freed back to the system, on a thread for files if there are any.
 	void returnMemory() noexcept;
 
-	// apsio::Observer interface
-	void onSessionAccepted(Solace::DialString endpoint, std::shared_ptr<apsio::Session> session) override;
-	void onSessionTerminated(std::shared_ptr<apsio::Session> session) override;
-	void onError(Solace::DialString endpoint, apsio::Error error) override;
+	/// What a thread does for returnMemory.
+	struct Trimming final : public apsio::Task {
+		explicit Trimming(HeapTrimmer& heap) noexcept
+			: trimmer{heap} {}
+
+		void run() noexcept override { trimmer.run(); }
+
+		HeapTrimmer& trimmer;
+	};
 
 	Log&							 _log;
 	User							 _user;
@@ -124,29 +134,22 @@ private:
 
 	// The order matters: the server is destroyed before what it uses, and the threads before what they work on
 	Solace::MemoryManager			_memory;
-	asio::io_context				_iocontext;
 	std::atomic<bool>				_hasFileThreads{false};  //!< Files are closed until the end, so also without threads
 	HeapTrimmer						_trimmer;
-	alignas(std::max_align_t) std::array<std::byte, 256> _trimmerStorage{};	 //!< For its work on a thread
+	Trimming						_trimming{_trimmer};
 	kasofs::Vfs						_vfs;
-	std::optional<asio::thread_pool> _fileThreads;  //!< They wait for disks
-	std::optional<asio::thread_pool> _sendThreads;  //!< They send and encrypt what is large
-	apsio::Server					_server;
+	std::optional<ThreadPool>		_fileThreads;  //!< They wait for disks
+	std::optional<ThreadPool>		_sendThreads;  //!< They send and encrypt what is large
+	std::unique_ptr<apsio::Server>	_server;
 	std::optional<Telemetry>		_telemetry;
 
-	SystemMemory								 _systemMemory;
-	MemoryGuard									 _guard;
-	asio::steady_timer							 _guardTimer;
-	alignas(std::max_align_t) std::array<std::byte, 256> _guardStorage{};  //!< For its handler
-	bool										 _isShortOfMemory{false};
-	size_t										 _closedClients{0};	 //!< Since that was logged
-	std::chrono::steady_clock::time_point		 _loggedClosedAt{};
+	SystemMemory							_systemMemory;
+	MemoryGuard								_guard;
+	bool									_isShortOfMemory{false};
+	size_t									_closedClients{0};  //!< Since that was logged
+	std::chrono::steady_clock::time_point	_loggedClosedAt{};
 
-	asio::signal_set				_stopSignals;
-	asio::signal_set				_reloadSignals;
-
-	std::vector<std::shared_ptr<apsio::Server::ConnectionListener>> _listeners;
-	std::unordered_set<std::shared_ptr<apsio::Session>>				_sessions;
+	std::binary_semaphore	_isDone{0};	 //!< What onServer asked for
 };
 
 }  // End of namespace apsiod

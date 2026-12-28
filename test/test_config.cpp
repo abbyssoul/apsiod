@@ -350,13 +350,13 @@ TEST(TestConfig, pathsAreAbsolute) {
 TEST(TestConfig, numbersAreChecked) {
 	auto const clients = "line 4: 'max-clients': it is not a number in the valid range";
 	auto const memory  = "line 4: 'memory-mib': it is not a number in the valid range";
-	for (auto const* value : {"0", "-1", "65536", "many", "3 4", "1.5"}) {
+	for (auto const* value : {"0", "-1", "16777217", "4294967297", "many", "3 4", "1.5"}) {
 		EXPECT_EQ(clients, problemOf(std::string{kLocal} + "max-clients: " + value + "\n")) << value;
 	}
 	for (auto const* value : {"0", "15", "1048577", "256M"}) {
 		EXPECT_EQ(memory, problemOf(std::string{kLocal} + "memory-mib: " + value + "\n")) << value;
 	}
-	EXPECT_EQ("none", problemOf(std::string{kLocal} + "max-clients: 65535\nmemory-mib: 1048576\n"));
+	EXPECT_EQ("none", problemOf(std::string{kLocal} + "max-clients: 16777216\nmemory-mib: 1048576\n"));
 	EXPECT_EQ("none", problemOf(std::string{kLocal} + "max-clients: 1\nmemory-mib: 16\n"));
 	EXPECT_EQ("none", problemOf(std::string{kLocal} + "reserve-mib: 0\n"));
 	EXPECT_EQ("line 4: 'reserve-mib': it is not a number in the valid range",

@@ -6,7 +6,9 @@ add_library(${PROJECT_NAME}_core STATIC
         memoryGuard.cpp
         metrics.cpp
         serviceManager.cpp
+        signals.cpp
         telemetry.cpp
+        threadPool.cpp
     )
 target_compile_features(${PROJECT_NAME}_core PUBLIC cxx_std_23)
 target_include_directories(${PROJECT_NAME}_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

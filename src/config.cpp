@@ -150,7 +150,7 @@ struct Reader {
 			return {};
 		}
 		if (key.equals("max-clients")) {
-			return readNumber(value, uint16{1}, std::numeric_limits<uint16>::max(), config.maxClients);
+			return readNumber(value, uint32{1}, Config::MostClients, config.maxClients);
 		}
 		if (key.equals("memory-mib")) {
 			return readNumber(value, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);

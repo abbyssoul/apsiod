@@ -518,6 +518,15 @@ class ServeTest(DaemonTestCase):
         with self.connect_unix() as client:
             client.attach("home")
 
+    def test_max_clients_needs_files(self):
+        """Each client takes a file descriptor, so more clients than those could never connect."""
+        config = self.configure(self.local_settings(max_clients=100000))
+        self.assertEqual(0, self.run_daemon("--check", "--config", config).returncode)  # It may run with other limits
+        started = subprocess.run(["sh", "-c", 'ulimit -n 4096; exec "$@"', "sh", DAEMON, "--config", config],
+                                 capture_output=True, text=True, timeout=DEADLINE, check=False, **as_user())
+        self.assertEqual(1, started.returncode, started)
+        self.assertIn("There can not be 100000 clients with only 4096 open files", started.stderr)
+
     def test_newest_clients_go_without_memory(self):
         """No computer has as much memory left as is asked for here, so there always is too little."""
         daemon = self.start(self.local_settings(max_clients=200, reserve_mib=1048576))
@@ -595,11 +604,11 @@ class ServeTest(DaemonTestCase):
         return len(os.listdir(f"/proc/{daemon.pid}/task"))
 
     def test_threads(self):
-        """The settings decide how many there are, besides the one that serves and that of the log."""
+        """The settings decide how many there are, besides the one that serves, that of the log and that for signals."""
         for changes, count in (({}, 16), ({"file_threads": 0}, 0), ({"file_threads": 2, "send_threads": 3}, 5)):
             with self.subTest(changes):
                 daemon = self.start(self.local_settings(**changes), f"threads-{count}")
-                self.assertEqual(2 + count, self.count_threads(daemon))
+                self.assertEqual(3 + count, self.count_threads(daemon))
                 with self.connect_unix() as client:
                     client.attach("home")
                 self.stop(daemon)
@@ -673,10 +682,10 @@ class ServeTest(DaemonTestCase):
                     self.assertLess(part // 2, len(received))
                     self.assertTrue(data[part:part + len(received)] == received)
                 self.wait_for_log(daemon, "Client disconnected", 49)
-                if descriptors is not None:  # It keeps pipes to use them again
+                if descriptors is not None:  # It keeps pipes to use them again, and one for the file
                     pipes = sum(os.readlink(f"/proc/{daemon.pid}/fd/{fd}").startswith("pipe:")
                                 for fd in os.listdir(f"/proc/{daemon.pid}/fd"))
-                    self.assertGreaterEqual(descriptors + pipes, len(os.listdir(f"/proc/{daemon.pid}/fd")))
+                    self.assertGreaterEqual(descriptors + 1 + pipes, len(os.listdir(f"/proc/{daemon.pid}/fd")))
                 self.stop(daemon)
 
     def test_stops_with_clients(self):
@@ -1066,7 +1075,7 @@ class TelemetryTest(DaemonTestCase):
     def test_threads(self):
         """There is one more, and none if it is off."""
         collector = self.collector()
-        for count, settings in ((2, {}), (3, {"telemetry": collector.url})):
+        for count, settings in ((3, {}), (4, {"telemetry": collector.url})):
             with self.subTest(settings):
                 daemon = self.start(self.local_settings(file_threads=0, **settings), f"threads-{count}")
                 self.assertEqual(count, len(os.listdir(f"/proc/{daemon.pid}/task")))

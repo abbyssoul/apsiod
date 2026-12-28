@@ -110,6 +110,7 @@ list of all sessions in the same way: when 100,000 left at once, nobody else was
 ### 6. Smaller things
 
 - **`max-clients` ends at 65,535**, as it is a 16-bit number. It counts for each endpoint, so more need several ports.
+  *Since 29 December 2026 it has 32 bits.*
 - **Without file descriptors, users are told "Permission denied"**, and the log says "Attach denied" (1,204 of 10,000 with room
   for 8,192 files). Probably the account can not be looked up then. Other clients wait without an answer.
 - **Files:** a client with one open file takes 2 descriptors, so `LimitNOFILE=524288` in the unit is enough for 100,000
@@ -169,7 +170,7 @@ What the server does now:
 Still open:
 
 - **100,000 at the same moment:** one thread does all handshakes, and clients give up before their turn.
-- **`max-clients` ends at 65,535** for each endpoint.
+- **`max-clients` ends at 65,535** for each endpoint. *Not any more, since 29 December 2026.*
 - **934 clients waited for more than a minute** in the run with 6144, while the server was idle. All were on one of the
   three client computers. Such delays came back
   [with monitoring](load-test-monitoring.md#2-the-network-card-drops-packets): the server's network card drops packets.

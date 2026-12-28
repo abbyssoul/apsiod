@@ -24,6 +24,9 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
   `docs/example.conf`.
 - Log through `Log`, never to stderr directly: whoever serves clients must not wait for whoever reads the log. Keep
   `discard_new`: with spdlog's default, `block`, a log that nobody read stopped the server for everybody.
+- The main thread is that of the server, and only calls `Server::run`. Signals and the memory guard have a thread of their
+  own, `Daemon::control`. Whatever it wants of the server goes through `onServer`. All that was
+  measured about giving memory back was with the server on the main thread. apsiod does not use Asio.
 - Metrics: a new number goes into `Metrics` (fixed size, one writer: the server's thread), `toOtlp`, the table in
   `docs/setup.md` and `TelemetryTest`. Never use the name of a client or a file as a label: each value is a series of its
   own. Clients must never wait for the collector: only the thread of `Telemetry` talks to it.

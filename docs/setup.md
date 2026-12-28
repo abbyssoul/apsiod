@@ -184,6 +184,16 @@ A client whose connection is closed gets an error for what it was doing, and wha
 So this is for emergencies: if it happens, lower `max-clients` or `memory-mib`, or add memory. `memory-mib` alone can not
 prevent it, as [the kernel needs memory for each client too](load-test-monitoring.md#6-100000-clients-that-write-at-once-need-too-much-memory).
 
+### More than some 100,000 clients
+
+`max-clients` counts for each endpoint, and can be far more than there is room for. Each client takes a file descriptor,
+and about three while it works with files. The services allow 524288 of them. If `max-clients` alone needs more than
+that, apsiod does not start, and says so. For more:
+
+- Set `LimitNOFILE` with `systemctl edit` for the service that has the clients. It can not be more than
+  `sysctl fs.nr_open` tells. The kernel's own value is 1048576, and systemd often raises it.
+- Set `memory-mib` too: see [what a client takes](proposals/million-clients.md).
+
 ## Client
 
 First check, which does not need root and says what is wrong if something is:

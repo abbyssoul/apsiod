@@ -15,11 +15,10 @@
  */
 #include "telemetry.hpp"
 
-#include <asio/post.hpp>
+#include "signals.hpp"
 
 #include <algorithm>
 #include <cerrno>
-#include <csignal>
 #include <exception>
 #include <format>
 #include <iterator>
@@ -182,15 +181,6 @@ private:
 };
 
 
-/// Signals are for the thread of the server.
-void
-blockSignals() noexcept {
-	sigset_t all;
-	sigfillset(&all);
-	pthread_sigmask(SIG_BLOCK, &all, nullptr);
-}
-
-
 std::string
 lastError() {
 	return std::generic_category().message(errno);
@@ -308,12 +298,12 @@ apsiod::toOtlp(Metrics& metrics, Identity const& identity, Extras const& extras)
 
 
 Telemetry::Telemetry(Collector const& collector, Identity identity, Metrics& metrics, Log& log,
-					 asio::io_context& iocontext, std::function<void()> update)
+					 apsio::Server& server, std::function<void()> update)
 	: _collector{collector}
 	, _identity{std::move(identity)}
 	, _metrics{metrics}
 	, _log{log}
-	, _iocontext{iocontext}
+	, _server{server}
 	, _update{std::move(update)}
 	, _stopEvent{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)} {
 	if (_stopEvent < 0) {
@@ -338,7 +328,7 @@ Telemetry::~Telemetry() {
 
 void
 Telemetry::run() noexcept {
-	blockSignals();
+	blockAllSignals();
 	::pthread_setname_np(::pthread_self(), "metrics");
 
 	auto const interval = std::chrono::seconds{_collector.interval};
@@ -363,21 +353,21 @@ Telemetry::run() noexcept {
 
 void
 Telemetry::probe() noexcept {
-	if (_askedAt.load(std::memory_order_relaxed) != 0) {
+	if (_askedAt.load(std::memory_order_acquire) != 0) {
 		return;
 	}
 
 	_askedAt.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-	try {
-		asio::post(_iocontext, [this]() {
-			auto const askedAt = Clock::time_point{Clock::duration{_askedAt.load(std::memory_order_relaxed)}};
-			_metrics.loopDelay.add(Clock::now() - askedAt);
-			_update();
-			_askedAt.store(0, std::memory_order_relaxed);
-		});
-	} catch (std::exception const&) {  // No memory: ask again later
-		_askedAt.store(0, std::memory_order_relaxed);
-	}
+	_server.post(_answer);
+}
+
+
+void
+Telemetry::answer() noexcept {
+	auto const askedAt = Clock::time_point{Clock::duration{_askedAt.load(std::memory_order_relaxed)}};
+	_metrics.loopDelay.add(Clock::now() - askedAt);
+	_update();
+	_askedAt.store(0, std::memory_order_release);
 }
 
 

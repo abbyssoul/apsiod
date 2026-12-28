@@ -26,7 +26,7 @@
 #include "log.hpp"
 #include "metrics.hpp"
 
-#include <asio/io_context.hpp>
+#include <apsio/server.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -83,23 +83,36 @@ public:
 
 	/**
 	 * Begin to send.
+	 * @param server Has to outlive this.
 	 * @param update Called by the thread of the server each second, for what has to be asked for there.
 	 * @throws std::system_error If there can not be a thread.
 	 */
-	Telemetry(Collector const& collector, Identity identity, Metrics& metrics, Log& log, asio::io_context& iocontext,
+	Telemetry(Collector const& collector, Identity identity, Metrics& metrics, Log& log, apsio::Server& server,
 			  std::function<void()> update);
 
-	/// Send the last numbers. This takes no longer than ClosingTime. The IO context must not run any more.
+	/// Send the last numbers. This takes no longer than ClosingTime. The server must not run any more.
 	~Telemetry();
 
 	Telemetry(Telemetry const&)				= delete;
 	Telemetry& operator= (Telemetry const&) = delete;
 
 private:
+	/// What the server's thread does as a sign of life.
+	struct Answer final : public apsio::Task {
+		explicit Answer(Telemetry& telemetry) noexcept
+			: owner{telemetry} {}
+
+		void run() noexcept override { owner.answer(); }
+
+		Telemetry& owner;
+	};
+
 	void run() noexcept;
 
 	/// Ask the server's thread for a sign of life, unless it still owes one.
 	void probe() noexcept;
+
+	void answer() noexcept;
 
 	void send() noexcept;
 
@@ -113,11 +126,12 @@ private:
 	Identity			  _identity;
 	Metrics&			  _metrics;
 	Log&				  _log;
-	asio::io_context&	  _iocontext;
+	apsio::Server&		  _server;
 	std::function<void()> _update;
 
 	std::chrono::system_clock::time_point _startedAt{std::chrono::system_clock::now()};
 	std::atomic<Clock::rep>				  _askedAt{0};  //!< When a sign of life was asked for, or 0 if there was one
+	Answer								  _answer{*this};
 	bool								  _isFailing{false};
 	int									  _stopEvent;  //!< An eventfd: it can be read once this has to stop
 	std::thread							  _thread;

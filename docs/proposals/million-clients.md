@@ -362,7 +362,8 @@ clients, no root, and no changed settings. Four computers were the clients, over
 
 - **Reads are fast now** because the memory that sessions do not take holds the files.
 - **By memory, a million would fit:** 5.3 GiB of 7.4. It needs a higher `LimitNOFILE`, which only the administrator can set,
-  and 16 listeners, as each takes at most 65,535 clients. This was not tried.
+  and 16 listeners, as each takes at most 65,535 clients. This was not tried. *`max-clients` goes further now, so one
+  listener is enough.*
 - **Writing is still limited by descriptors.** A client that writes a file of its own needs two more. With 500,000 clients,
   only about 24,000 descriptors were left. When all of them wanted to write, 455,000 requests got `EMFILE`, as they should,
   and no client was closed.

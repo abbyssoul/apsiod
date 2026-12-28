@@ -5,7 +5,9 @@ set(TEST_SOURCE_FILES
         test_config.cpp
         test_memoryGuard.cpp
         test_metrics.cpp
+        test_signals.cpp
         test_telemetry.cpp
+        test_threadPool.cpp
     )
 
 find_package(GTest REQUIRED)

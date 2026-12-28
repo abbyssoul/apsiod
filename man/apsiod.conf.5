@@ -165,7 +165,13 @@ The log tells when the kernel begins.
 .SH LIMITS
 .TP
 .BI max-clients: " number"
-Most connections to one endpoint at a time, from 1 to 65535, by default 32.
+Most connections to one endpoint at a time, from 1 to 16777216, by default 32.
+Each takes a file descriptor, and more for the files that it uses.
+The services allow 524288 of them, see
+.B LimitNOFILE
+in
+.BR systemd.exec (5).
+If there can not be as many as this number, the daemon does not start.
 .TP
 .BI memory-mib: " number"
 Most memory for clients and their messages, for all connections together, from

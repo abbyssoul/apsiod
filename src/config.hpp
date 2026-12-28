@@ -81,6 +81,7 @@ struct Collector {
 struct Config {
 	static constexpr Solace::uint32 MaxEndpoints = 8;
 	static constexpr Solace::uint32 MaxShares	 = 64;
+	static constexpr Solace::uint32 MostClients	 = 16 * 1024 * 1024;  //!< That "max-clients" can be
 
 	static constexpr Solace::uint16 DefaultFileThreads = 16;
 
@@ -99,7 +100,7 @@ struct Config {
 
 	Solace::StringView forwardTo;  //!< Directory with a socket for each user, if this is a gateway
 
-	Solace::uint16 maxClients{32};
+	Solace::uint32 maxClients{32};
 	Solace::uint32 memoryMiB{256};
 	Solace::Optional<Solace::uint32> reserveMiB;  //!< "reserve-mib": MemoryGuard::defaultReserve if it is not given
 
