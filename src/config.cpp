@@ -113,7 +113,7 @@ isAbsolutePath(StringView path) noexcept {
 }
 
 /// Whether a path is that of a home directory, or in it.
-constexpr bool
+bool
 isInHome(StringView path) noexcept {
 	return path.equals("~") || path.startsWith("~/");
 }
@@ -334,7 +334,7 @@ struct Reader {
 };
 
 
-constexpr bool
+bool
 canRepeat(StringView key) noexcept {
 	return key.equals("listen") || key.equals("share");
 }
