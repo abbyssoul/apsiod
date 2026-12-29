@@ -972,7 +972,8 @@ struct Node {
 	int         error{0};     ///< Of a write that was already reported as done
 	std::vector<Place> places;  ///< To find it again on a new connection, the last one first. Hard links are others
 	std::vector<HeldLock> locks;
-	bool        isAppended{false};  ///< Somebody has opened it with O_APPEND
+	bool        wasLocked{false};  ///< By a program of this mount
+	off_t       kernelSize{0};  ///< The kernel knows that the file is at least this long, see refreshLocked()
 	bool        isStale{false};       ///< It was not found again, so the server does not know the fid
 	Clock::time_point wroteAt{};      ///< When the server confirmed a write that was not synced since
 	Clock::time_point unsafeUntil{};  ///< The server may have lost such a write
@@ -1163,6 +1164,9 @@ void learnChild(Node& directory, std::string const& name, uint64_t inode, uint64
 
 /// Seconds that the kernel may use attributes that have just been read, or are known
 double timeOf(Node const& node) {
+	// Several programs that lock it ask at the same time. If the kernel remembered this, it could give one of them the
+	// old size while it stores the new one for another. To ask again is quick, as this program knows the answer
+	if (node.wasLocked) return 0;
 	if (!options.news || !node.isWatched) return options.timeout;
 	return Clock::now() < node.until ? options.kernelTime : 0;
 }
@@ -1274,6 +1278,7 @@ bool readAttributes(Response& response, Node& node, uint64_t since) {
 	Attributes attributes;
 	if (!readAttributes(response, attributes)) return false;
 	node.attributes = attributes;
+	node.kernelSize = std::min(node.kernelSize, attributes.st_size);
 	if (attributes.isWatched) node.isWatched = true;
 	node.until = timeLimit(node, since);
 	return true;
@@ -1724,7 +1729,6 @@ void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	auto const opened = *info;
 	bool const isTruncated = (opened.flags & O_TRUNC) != 0;  // libfuse has the kernel leave that to this program
 	bool const isRead = (opened.flags & O_ACCMODE) == O_RDONLY && !isTruncated;
-	if (opened.flags & O_APPEND) node->isAppended = true;
 	if (isRead && !node->places.empty()) {
 		auto const parent = nodes.find(node->places.back().directory);
 		if (parent != nodes.end() && parent->second) parent->second->habit = std::min(parent->second->habit + 2, 8);
@@ -1826,7 +1830,6 @@ void create(Question const& request, fuse_ino_t parent, char const* name, mode_t
 		auto* node = remember(nodeFid, attributes, since);
 		learnChild(*directory, name, attributes.st_ino, since);
 		place(*node, *directory, name);
-		if (opened.flags & O_APPEND) node->isAppended = true;
 		auto const entry = entryOf(*node, *directory, name);
 		auto* const file = newOpenFile(node, fid);
 		file->flags = static_cast<uint32_t>(opened.flags & O_ACCMODE);
@@ -1890,6 +1893,7 @@ void writeFile(Question const& request, fuse_ino_t inode, char const* data, size
 	auto* node = nodeOf(inode);
 	auto& file = *reinterpret_cast<OpenFile*>(info->fh);
 	file.hasWritten = true;
+	node->kernelSize = std::max(node->kernelSize, offset + static_cast<off_t>(size));
 	++node->changes;
 	changed(*node);
 	auto const at = static_cast<uint64_t>(offset);
@@ -2334,7 +2338,7 @@ size_t wantingLocks{0};         ///< At most so many locks are not taken again y
 struct Refreshing {
 	Question   request;  ///< It is answered when that is done
 	fuse_ino_t inode;
-	off_t      size;     ///< How long the file is now, or 0 if that is not known or nobody appends to it
+	off_t      size;     ///< How long the file is now, or 0 if the kernel knows that
 };
 std::deque<Refreshing> toRefresh;
 std::condition_variable_any refreshWork;
@@ -2538,6 +2542,7 @@ void waitForLock(LockWait wait) {
 /// The program has it. What was read before can be older than what the last owner has written.
 void takeLock(LockWait const& wait, OpenFile const& file, Response& response, uint64_t since) {
 	auto& node = *file.node;
+	node.wasLocked = true;
 	addHeldLock(node, wait.wanted);
 	if (wait.request.isAnswered()) {  // The program was killed
 		releaseLock(wait.wanted.file, wait.wanted, [](int) {});
@@ -2546,7 +2551,7 @@ void takeLock(LockWait const& wait, OpenFile const& file, Response& response, ui
 	++node.changes;
 	off_t size = 0;
 	if (!node.isWriting() && readAttributes(response, node, since)) {
-		if (node.isAppended) size = node.attributes.st_size;
+		if (node.attributes.st_size > node.kernelSize) size = node.kernelSize = node.attributes.st_size;
 	} else {
 		changed(node);
 	}
@@ -2773,9 +2778,11 @@ void askForWantingLocks() {
 		auto const [request, inode, size] = toRefresh.front();
 		toRefresh.pop_front();
 		lock.unlock();
-		// To append, the kernel uses the size that it knows, and does not ask for a new one. Storing the last byte makes
-		// that size larger. It is not the real one, but the kernel forgets it again at once. Nothing makes the size
-		// smaller, but reading and 'stat' ask for it
+		// The kernel has to know the size before the program goes on. To append, it does not ask for a new one. And an
+		// answer to 'stat' is given to the program, but not used by the kernel, if this function is called for another
+		// program meanwhile: then the kernel finds nothing to read in a file that was empty. Storing the last byte makes
+		// the size larger. It is not the real one, but the kernel forgets it again at once. Never store it if the size
+		// is known: others with a shared lock could read it. Nothing makes the size smaller, but reading asks for it
 		if (size > 0) {
 			char last = 0;
 			fuse_bufvec data = FUSE_BUFVEC_INIT(1);

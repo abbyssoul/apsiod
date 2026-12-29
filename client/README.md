@@ -101,7 +101,7 @@ Locks of `fcntl` and of `flock` count for all clients of the server, but not for
 - **The server never waits**, so the client asks again for a program that waits: after 5 ms, then less often, up to every
   250 ms. Who has waited longest is not always the next. Nothing notices programs that wait for each other for ever.
 - **What the last owner has written is seen** by the next one: writes arrive at the server before a lock is released, and
-  the kernel reads the file again after it was locked. This also counts for programs that append to a file which stays
+  the kernel reads the file again after it was locked, and asks for its size each time. This also counts for programs that append to a file which stays
   open, but not if another computer has made the file shorter meanwhile.
 - **Both kinds are independent of each other**, as on a local disk: a program can take both. The kernel's 9P client makes
   one kind of them. So a `flock` there conflicts with either kind here.

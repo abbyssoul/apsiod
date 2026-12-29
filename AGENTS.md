@@ -53,6 +53,9 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
 - Locks of `mount.9pfuse`: a program that had a lock must never write after somebody else could get it. So the server is
   told to forget the file when a lock was not taken again, and writes are answered before a lock is released. The kernel
   names no process when it releases a lock, but to the server that is a part of the owner.
+- The kernel can miss a new size of a file: it ignores the answer to `stat` for itself if `notify_inval_inode` comes in
+  between, and then reads nothing. So it gets the size before a lock is granted, and remembers no attributes of files that
+  were locked. SQLite failed in one of 40 runs. `test_growing_while_others_lock` finds it within a second.
 - The server keeps locks after a connection ends, so forget one when its release is sent, not when it is answered, and
   release all before a file is closed. Claim to have had a lock "recently" only from when a request was sent that has an
   answer: a wrong claim after a restart of the server damages files.

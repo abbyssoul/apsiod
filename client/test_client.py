@@ -410,6 +410,35 @@ class Fuse9pTest(test_apsiod.DaemonTestCase):
             self.assertEqual("ok", base.execute("pragma integrity_check").fetchone()[0])
             self.assertEqual((160, 159), base.execute("select count(*), max(number) from numbers").fetchone())
 
+    def test_growing_while_others_lock(self):
+        """Programs of a mount lock a file at the same time that was empty before. They can read all that is there."""
+        first, second = self.two_mounts()
+        put(self.there("file"), b"")
+        script = """
+            with open(sys.argv[1], "r+b", buffering=0) as file:
+                for line in sys.stdin:
+                    size = int(line)
+                    fcntl.lockf(file, fcntl.LOCK_SH, 1, 10000)
+                    fcntl.lockf(file, fcntl.LOCK_SH, 1, 10001)  # As SQLite does it
+                    fcntl.lockf(file, fcntl.LOCK_UN, 1, 10000)
+                    seen = os.fstat(file.fileno()).st_size
+                    count = len(os.pread(file.fileno(), 9000, 0))
+                    fcntl.lockf(file, fcntl.LOCK_UN)
+                    say("ok" if seen == count == size else f"{size} bytes, but it saw {seen} and read {count}")
+            """
+        programs = [self.program(script, f"{first}/file") for _ in range(3)]
+        with open(f"{second}/file", "r+b", buffering=0) as file:
+            end, size = time.monotonic() + 8, 0
+            while time.monotonic() < end:
+                size = 0 if size else 8192
+                fcntl.lockf(file, fcntl.LOCK_EX)
+                file.truncate(size)
+                fcntl.lockf(file, fcntl.LOCK_UN)
+                for each in programs:
+                    each.stdin.write(f"{size}\n")
+                    each.stdin.flush()
+                self.assertEqual(["ok\n"] * 3, [each.stdout.readline() for each in programs])
+
     def test_appending_to_a_locked_file(self):
         """It is open all the time, so only the lock tells the kernel how long the file is now."""
         mounts = self.two_mounts()
