@@ -1678,5 +1678,180 @@ class ManyRequestsTest(MountTestCase):
         self.assertEqual(["True\n"] * count, [each.stdout.readline() for each in programs])
 
 
+class ManyFilesTest(MountTestCase):
+    """The kernel remembers more files than a server allows a connection to have. The client then gives some back."""
+
+    FEW = "--max-fids=64"
+
+    def fill(self, name, count):
+        os.mkdir(self.there(name))
+        for index in range(count):
+            put(self.there(f"{name}/{index}"), b"%d" % index)
+
+    def look(self, name):
+        """Sizes, as the listing tells them."""
+        with os.scandir(self.here(name)) as entries:
+            return {entry.name: entry.stat().st_size for entry in entries}
+
+    def test_more_than_the_server_allows(self):
+        """One directory alone has more than the client asks for at once."""
+        self.start(self.tls_settings())
+        self.mount_from(self.port)
+        counts = {"first": 100, "large": 50_000, "other": 25_000}
+        for name, count in counts.items():
+            self.fill(name, count)
+        inodes = {}
+        for name, count in counts.items():
+            inodes[name] = os.stat(self.here(f"{name}/7")).st_ino
+            self.assertEqual({str(index): len(str(index)) for index in range(count)}, self.look(name))
+        for name, count in counts.items():
+            self.assertEqual(inodes[name], os.stat(self.here(f"{name}/7")).st_ino)
+            for index in range(0, count, count // 50):
+                self.assertEqual(b"%d" % index, get(self.here(f"{name}/{index}")))
+        put(self.here("first/new"), b"new")
+        self.assertEqual(b"new", get(self.there("first/new")))
+
+    def few(self):
+        """A mount that knows a file in two directories, and has given all three back since."""
+        self.daemon = self.start(self.tls_settings())
+        self.mount_from(self.port, options=[self.FEW])
+        os.makedirs(self.there("a/b"))
+        os.mkdir(self.there("c"))
+        put(self.there("a/b/file"), b"content")
+        self.fill("others", 500)
+        self.held = {}
+        for name in ("a", "a/b", "a/b/file"):
+            # The kernel uses the same file for this without looking for its name again
+            self.held[name] = os.open(self.here(name), os.O_PATH)
+            self.addCleanup(os.close, self.held[name])
+        self.look("others")
+        for index in range(0, 500, 5):
+            get(self.here(f"others/{index}"))
+        time.sleep(1.2)  # The kernel remembers for a second
+
+    def held_file(self):
+        return f"/proc/self/fd/{self.held['a/b/file']}"
+
+    def test_files_are_found_again(self):
+        self.few()
+        self.assertEqual(7, os.fstat(self.held["a/b/file"]).st_size)
+        self.assertEqual(b"content", get(self.held_file()))
+        self.assertEqual(["file"], os.listdir(f"/proc/self/fd/{self.held['a/b']}"))
+
+    def test_first_use_changes_something(self):
+        """Each of these begins with directories that have been given back."""
+        for number, change in enumerate((
+                lambda at: os.chmod(self.held_file(), 0o600),
+                lambda at: put(self.held_file(), b"short"),
+                lambda at: os.mkdir("new", dir_fd=at),
+                lambda at: os.symlink("target", "new", dir_fd=at),
+                lambda at: os.link("file", "new", src_dir_fd=at, dst_dir_fd=at),
+                lambda at: os.close(os.open("new", os.O_CREAT | os.O_WRONLY, dir_fd=at)),
+                lambda at: os.unlink("file", dir_fd=at),
+                lambda at: os.rename("file", self.here("c/moved"), src_dir_fd=at))):
+            with self.subTest(number):
+                self.few()
+                change(self.held["a/b"])
+                place = self.there("a/b")
+                if number == 0:
+                    self.assertEqual(0o600, stat.S_IMODE(os.stat(f"{place}/file").st_mode))
+                elif number == 1:
+                    self.assertEqual(b"short", get(f"{place}/file"))
+                elif number < 6:
+                    self.assertEqual(["file", "new"], sorted(os.listdir(place)))
+                else:
+                    self.assertEqual([], os.listdir(place))
+                    self.assertEqual(["moved"] if number == 7 else [], os.listdir(self.there("c")))
+            self.doCleanups()
+            self.setUp()
+
+    def test_changes_by_others(self):
+        """The server does not tell them for files that were given back."""
+        self.few()
+        self.assertEqual(b"content", get(self.here("a/b/file")))
+        self.look("others")
+        for index in range(0, 500, 5):
+            get(self.here(f"others/{index}"))
+        put(self.there("a/b/file"), b"changed")
+        put(self.there("a/b/more"), b"")
+        time.sleep(REMEMBERED)
+        self.assertEqual(b"changed", get(self.here("a/b/file")))
+        self.assertEqual(["file", "more"], sorted(os.listdir(self.here("a/b"))))
+
+    def test_another_file_is_never_used_instead(self):
+        self.few()
+        os.rename(self.there("a/b/file"), self.there("c/file"))
+        put(self.there("a/b/file"), b"another")
+        for use in (lambda: os.chmod(self.held_file(), 0), lambda: put(self.held_file(), b"")):
+            with self.assertRaises(OSError) as raised:
+                use()
+            self.assertEqual(errno.ESTALE, raised.exception.errno)
+        self.assertEqual(b"another", get(self.there("a/b/file")))
+        self.assertEqual(b"content", get(self.there("c/file")))
+        self.assertEqual(b"another", get(self.here("a/b/file")))
+
+    def test_directories_that_have_changed_places(self):
+        """Each is remembered below the other."""
+        self.few()
+        os.rename(self.there("a/b"), self.there("b"))
+        os.rename(self.there("a"), self.there("b/a"))
+        self.assertEqual(["a", "file"], sorted(os.listdir(self.here("b"))))
+        self.assertEqual([], os.listdir(self.here("b/a")))
+        self.assertEqual(b"content", get(self.here("b/file")))
+
+    def test_open_files_stay(self):
+        """They could not be found again by their names."""
+        self.few()
+        with open(self.here("a/b/file"), "r+b", buffering=0) as file:
+            os.rename(self.there("a/b/file"), self.there("c/file"))
+            self.look("others")
+            for index in range(0, 500, 5):
+                get(self.here(f"others/{index}"))
+            self.assertEqual(b"content", file.read())
+            file.write(b" and more")
+            os.fsync(file.fileno())
+            self.assertEqual(16, os.fstat(file.fileno()).st_size)
+        self.assertEqual(b"content and more", get(self.there("c/file")))
+
+    def test_new_connection(self):
+        """The directories of an open file are needed to find it, and have been given back."""
+        self.few()
+        with open(self.here("a/b/file"), "r+b", buffering=0) as file:
+            self.look("others")
+            for index in range(0, 500, 5):
+                get(self.here(f"others/{index}"))
+            self.kill(self.daemon)
+            settings = self.tls_settings()
+            settings["listen"] = f"tls:127.0.0.1:{self.port}"
+            self.start(settings, name="again.conf")
+            self.assertEqual(b"content", file.read())
+            file.write(b" and more")
+        self.assertEqual(b"content and more", get(self.there("a/b/file")))
+        self.assertEqual(["file"], os.listdir(f"/proc/self/fd/{self.held['a/b']}"))
+        self.assertEqual(500, len(self.look("others")))
+
+    def test_programs_at_the_same_time(self):
+        """More directories at once than files may be known."""
+        self.start(self.tls_settings())
+        self.mount_from(self.port, options=[self.FEW])
+        for index in range(12):
+            self.fill(f"d{index}", 200)
+        work = """
+            for turn in range(3):
+                for name in sorted(os.listdir(sys.argv[1]), key=lambda name: hash((name, sys.argv[1]))):
+                    path = os.path.join(sys.argv[1], name)
+                    with open(path, "rb") as file:
+                        if file.read() != name.encode() * (turn + 1): say("wrong " + path)
+                    with open(path, "ab") as file:
+                        file.write(name.encode())
+            say("done")
+            """
+        programs = [program(self, work, self.here(f"d{index}")) for index in range(12)]
+        self.assertEqual(["done\n"] * 12, [each.stdout.readline() for each in programs])
+        for index in range(12):
+            for name in os.listdir(self.there(f"d{index}")):
+                self.assertEqual(name.encode() * 4, get(self.there(f"d{index}/{name}")))
+
+
 if __name__ == "__main__":
     unittest.main()

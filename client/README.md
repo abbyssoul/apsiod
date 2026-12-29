@@ -27,6 +27,12 @@ It speaks 9P2000.L over TLS. It is fast only with a server that promises to keep
   the older content could win.
 - **It guesses**: when looking up files was followed by opening them, it opens the next ones during the lookup.
 
+- **It gives files back.** The kernel remembers as many files as there is memory for, but apsiod allows a connection only
+  65,536 fids. Beyond 49,152, the client gives back those that were not used for longest. When such a file is used
+  again, it is looked for by its name first, and has to have the same inode number. That takes a round trip for each
+  directory above it that was given back too. If others have moved the file meanwhile, a program that still holds it
+  without having it open, such as a shell in that directory, gets `ESTALE`. Files that are open are never given back.
+
 ## Build and run
 
 It needs libfuse 3.17 or newer, and the sources of [9p-serial](https://github.com/abbyssoul/9p-serial) for its TLS code.
@@ -53,6 +59,7 @@ All options are in the manual page. These matter for speed, and can be given wit
 | `--no-news` | Do not ask for news about changes. Then `--timeout` is for all files |
 | `--timeout=S` | How long to remember files that are not watched, 3 seconds by default |
 | `--spin=US` | Microseconds to watch for an answer before sleeping, 1000 by default, 0 for never |
+| `--max-fids=N` | Files that the server has to know at a time, 49152 by default |
 | `--window=N` | Blocks to read ahead, 0 for none |
 | `--no-batch`, `--no-prefetch`, `--no-write-behind`, `--no-known-names`, `--no-open-ahead` | Do without one of the ideas, to measure it |
 
@@ -65,7 +72,7 @@ OPTIONS=--no-news make test-client
 ```
 
 A report of a sanitizer fails the tests. CI runs all of them on each push, also with AddressSanitizer and ThreadSanitizer,
-without news, without writing behind, and as with other servers.
+without news, without writing behind, with very few fids, and as with other servers.
 
 ## Rules between client and server
 

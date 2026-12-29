@@ -139,6 +139,14 @@ Blocks of 512 KiB to read ahead, by default 8.
 .BI spin= microseconds
 How long to watch for an answer before sleeping, by default 1000.
 0 saves processor time, and makes each request slower.
+.TP
+.BI max\-fids= number
+How many files the server has to know for this mount at a time, by default 49152, at least 64.
+It can be a quarter more for a moment.
+The mount can have any number of files, but beyond this it takes longer to use one again that was not used for long.
+.B apsiod
+allows 65536.
+Lower this for a server that allows fewer.
 .SH FLAGS
 .TP
 .BR \-f ", " \-\-dry\-run

@@ -73,6 +73,7 @@ jobs:
           - { name: with ThreadSanitizer, sanitize: thread }
           - { name: without news, options: --no-news }
           - { name: without writing behind, options: --no-write-behind --window=0 }
+          - { name: with few fids, options: --max-fids=64 }
           - { name: as with other servers, options: --no-ordered, tests: Fuse9pTest }
     env:
       CC: gcc

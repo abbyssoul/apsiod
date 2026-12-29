@@ -65,6 +65,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -107,6 +108,7 @@ struct Options {
 	bool     serverChecks{true};  ///< Leave permissions to the server, instead of asking for attributes to check them
 	bool     verbose{false};
 	unsigned reconnect{300};   ///< Seconds that programs wait for a lost server, 0 to end the mount instead
+	unsigned maxFids{48 * 1024};  ///< Files that the server has to know at a time, see makeRoom(). apsiod allows 65,536
 	unsigned spin{1000};       ///< Microseconds to look for a response before sleeping, 0 to sleep at once
 } options;
 
@@ -145,6 +147,14 @@ public:
 
 	Type type() const { return static_cast<Type>(_data[4]); }
 
+	/// Add the fids of files that have to be known for it.
+	void addFids(std::unordered_set<uint32_t>& to) const {
+		constexpr size_t First = 7;
+		to.insert(get<uint32_t>(First));
+		if (type() == Link) to.insert(get<uint32_t>(First + 4));
+		if (type() == RenameAt) to.insert(get<uint32_t>(First + 4 + 2 + get<uint16_t>(First + 4)));
+	}
+
 	std::string const& finish(uint16_t tag) {
 		auto const size = static_cast<uint32_t>(_data.size());
 		memcpy(_data.data(), &size, 4);
@@ -153,6 +163,13 @@ public:
 	}
 
 private:
+	template <typename T>
+	T get(size_t at) const {
+		T value;
+		memcpy(&value, _data.data() + at, sizeof(T));
+		return value;
+	}
+
 	struct Bytes : std::string {
 		explicit Bytes(size_t size) : std::string(size, '\0') {}
 	} _data;
@@ -485,6 +502,29 @@ public:
 		std::lock_guard lock{state};
 		send(std::move(request), [](Responses&) {});
 		_freeFids.push_back(fid);
+	}
+	/// The same for many
+	void clunk(std::vector<uint32_t> const& fids) {
+		if (!options.batch) {  // The number may only be used again once its request was sent
+			for (auto const fid : fids) clunk(fid);
+			return;
+		}
+		if (fids.empty()) return;
+		std::vector<Request> requests;
+		for (auto const fid : fids) requests.push_back(std::move(Request{Clunk}.add(fid)));
+		std::lock_guard lock{state};
+		send(std::move(requests), [](Responses&) {});
+		_freeFids.insert(_freeFids.end(), fids.begin(), fids.end());
+	}
+	/// How many the server has to know
+	size_t countFids() const { return _lastFid - _freeFids.size(); }
+	/// Those of requests that were not answered. If the connection is lost, they are sent again.
+	std::unordered_set<uint32_t> fidsInUse() const {
+		std::unordered_set<uint32_t> result;
+		for (auto const& [number, batch] : _unanswered) {
+			for (auto const& request : batch->requests) request.addFids(result);
+		}
+		return result;
 	}
 	/// Have the server forget a fid during recovery, but keep its number.
 	void drop(uint32_t fid) {
@@ -1006,9 +1046,18 @@ struct Node {
 	Clock::time_point namesUntil;
 	std::shared_ptr<Ahead> ahead;
 	std::vector<std::function<void()>> written;  ///< What waits for writing to be done
+	size_t      pins{0};      ///< Who needs the node, and its fid if it has one
+	std::optional<std::list<Node*>::iterator> awake;  ///< Where it is in 'awake'
+	std::vector<std::function<void(int)>> wakers;     ///< What waits for a fid, see wake()
+	Node*       waitsFor{nullptr};  ///< The directory that needs a fid first
 };
 
 struct OpenFile {
+	OpenFile(Node* ofNode, uint32_t itsFid) : node{ofNode}, fid{itsFid} { ++node->pins; }
+	~OpenFile() { --node->pins; }
+	OpenFile(OpenFile const&) = delete;
+	OpenFile& operator=(OpenFile const&) = delete;
+
 	Node*    node;
 	uint32_t fid;
 	bool     hasWritten{false};
@@ -1035,10 +1084,17 @@ struct Entry {
 };
 
 struct OpenDirectory {
+	explicit OpenDirectory(Node* ofNode) : node{ofNode} { ++node->pins; }
+	~OpenDirectory() { --node->pins; }
+	OpenDirectory(OpenDirectory const&) = delete;
+	OpenDirectory& operator=(OpenDirectory const&) = delete;
+
 	Node*              node;
 	uint64_t           since{0};       ///< When the listing was asked for, see changed()
 	uint32_t           fid{NoFid};
 	std::deque<Entry>  entries;
+	size_t             taken{0};       ///< Entries that a program has got, or more
+	std::optional<uint64_t> next{};    ///< Where to go on, if the program has to take entries first
 	size_t             pending{0};     ///< Batches that have not been answered
 	bool               isComplete{false};
 	bool               isLearned{false};
@@ -1048,6 +1104,7 @@ struct OpenDirectory {
 };
 
 Node root;
+std::list<Node*> awake;  ///< Nodes with a fid, but the root. Those that were used last are at the end
 std::unordered_map<uint64_t, Node*> nodes;  ///< By inode number
 std::set<OpenFile*> openFiles;              ///< Those that the server has opened
 std::set<OpenDirectory*> openDirectories;
@@ -1056,10 +1113,7 @@ OpenFile* findOpen(OpenFile* file, uint64_t number) {
 	return openFiles.count(file) != 0 && file->number == number ? file : nullptr;
 }
 OpenFile* newOpenFile(Node* node, uint32_t fid) {
-	auto* const file = new OpenFile;
-	file->node = node;
-	file->fid = fid;
-	return file;
+	return new OpenFile{node, fid};
 }
 
 Node* nodeOf(fuse_ino_t inode) { return inode == FUSE_ROOT_ID ? &root : reinterpret_cast<Node*>(inode); }
@@ -1317,6 +1371,155 @@ void onceWritten(Node& node, std::function<void()> what) {
 	}
 }
 
+// ---- Fids -----------------------------------------------------------------------------------------------------------
+//
+// The kernel remembers as many files as there is memory for, and a server allows a connection only so many fids. So
+// this program gives back the fids of files that were not used for longest, which are asleep then. When such a file is
+// used again, it is looked for by its name, and has to be the same one. That takes a round trip for each directory
+// above it that is asleep too.
+
+/// The file is used now.
+void touch(Node& node) {
+	if (node.awake) awake.splice(awake.end(), awake, *node.awake);
+}
+void setAwake(Node& node, uint32_t fid) {
+	node.fid = fid;
+	node.isStale = false;
+	node.awake = awake.insert(awake.end(), &node);
+}
+/// The caller takes care of its fid.
+void leaveAwake(Node& node) {
+	if (node.awake) awake.erase(*std::exchange(node.awake, {}));
+}
+
+/// Whether only its fid would be missing to use it
+bool canSleep(Node const& node, std::unordered_set<uint32_t> const& fidsInUse) {
+	return node.pins == 0 && !node.isStale && !node.isWriting() && !node.places.empty()
+			&& (!node.ahead || node.ahead->until < Clock::now()) && fidsInUse.count(node.fid) == 0;
+}
+
+/// Give fids back if there are too many. To be called before new ones are taken.
+void makeRoom() {
+	static size_t tryAgainAt = 0;  // It takes long to find out that all are in use
+	auto const count = server->countFids();
+	if (count <= options.maxFids) tryAgainAt = 0;
+	if (count <= options.maxFids || count < tryAgainAt || server->isParked()) return;
+
+	size_t const surplus = count - options.maxFids + options.maxFids / 32;
+	auto const inUse = server->fidsInUse();
+	std::vector<uint32_t> fids;
+	for (size_t left = std::min(awake.size(), 4 * surplus); left > 0 && fids.size() < surplus; --left) {
+		auto& node = *awake.front();
+		if (!canSleep(node, inUse)) {
+			touch(node);
+			continue;
+		}
+		if (auto const ahead = std::exchange(node.ahead, {})) fids.push_back(ahead->fid);
+		fids.push_back(std::exchange(node.fid, NoFid));
+		leaveAwake(node);
+		// The server tells no news about it from now on
+		node.isWatched = false;
+		node.until = {};
+		forgetNames(node);
+	}
+	if (fids.size() < surplus) tryAgainAt = count + options.maxFids / 32;
+	server->clunk(fids);
+}
+
+void wakeBy(Node& node, std::vector<Place> places);
+
+/// Have the server know a file again, and then call 'done', with an error number if that failed.
+void wake(Node& node, std::function<void(int)> done) {
+	if (node.fid != NoFid) {
+		touch(node);
+		done(0);
+		return;
+	}
+	node.wakers.push_back(std::move(done));
+	if (node.wakers.size() > 1) return;
+	++node.pins;
+	wakeBy(node, node.places);
+}
+
+void finishWaking(Node& node, int error) {
+	--node.pins;
+	for (auto& done : std::exchange(node.wakers, {})) done(error);
+}
+
+/// Look for the file by the last of these places, or by the others if it is not there any more.
+void wakeBy(Node& node, std::vector<Place> places) {
+	if (node.fid != NoFid || places.empty()) {  // It can have got one by a lookup meanwhile
+		finishWaking(node, node.fid != NoFid ? 0 : ESTALE);
+		return;
+	}
+	auto const place = std::move(places.back());
+	places.pop_back();
+	auto const found = nodes.find(place.directory);
+	auto* const directory = found == nodes.end() ? nullptr : found->second;
+	// What others have moved can be remembered in places that are below each other
+	auto const* above = directory;
+	while (above && above != &node) above = above->waitsFor;
+	if (!directory || above) {
+		wakeBy(node, std::move(places));
+		return;
+	}
+	node.waitsFor = directory;
+	++directory->pins;
+	wake(*directory, [=, &node, places = std::move(places)](int error) mutable {
+		node.waitsFor = nullptr;
+		if (error) {
+			--directory->pins;
+			error == ESTALE ? wakeBy(node, std::move(places)) : finishWaking(node, error);
+			return;
+		}
+		auto const fid = server->newFid();
+		server->send(together(walk(directory->fid, fid, place.name), getAttrAndWatch(fid)),
+				[=, &node, places = std::move(places)](Responses& responses) {
+			--directory->pins;
+			Attributes attributes;
+			int const problem = responses[0].error();
+			if (problem) {
+				server->forget(fid);
+				bool const isGone = problem == ENOENT || problem == ENOTDIR || problem == ESTALE;
+				isGone ? wakeBy(node, places) : finishWaking(node, problem);
+				return;
+			}
+			bool const isRead = readAttributes(responses[1], attributes);
+			bool const isSame = isRead && attributes.st_ino == node.attributes.st_ino
+					&& (attributes.st_mode & S_IFMT) == (node.attributes.st_mode & S_IFMT);
+			if (!isSame || node.fid != NoFid) {
+				server->clunk(fid);
+				wakeBy(node, places);
+				return;
+			}
+			setAwake(node, fid);
+			if (node.lookups == 0) leaveAwake(node);  // Forgotten meanwhile
+			// The attributes stay the old ones: open() compares them, to know whether the kernel has the right content
+			node.isWatched = attributes.isWatched;
+			finishWaking(node, 0);
+		});
+	});
+}
+
+/// Whether the server knows these files. If not, this does 'again' once it does, or answers with an error. To be called
+/// before the fids of nodes are used. What 'again' needs has to be copied.
+bool areAwake(Question const& request, std::initializer_list<Node*> wanted, std::function<void()> again) {
+	for (auto* const node : wanted) touch(*node);
+	makeRoom();
+	for (auto* const node : wanted) {
+		if (node->fid != NoFid) continue;
+		wake(*node, [=, again = std::move(again)](int error) {
+			if (error) {
+				fuse_reply_err(request, error);
+			} else if (!request.isAnswered()) {  // Otherwise the kernel may have forgotten the other files
+				again();
+			}
+		});
+		return false;
+	}
+	return true;
+}
+
 /// The file that a new fid is for. If it is known already, the fid is not needed.
 Node* remember(uint32_t fid, Attributes const& attributes, uint64_t since) {
 	auto& node = nodes[attributes.st_ino];
@@ -1324,16 +1527,14 @@ Node* remember(uint32_t fid, Attributes const& attributes, uint64_t since) {
 		server->clunk(fid);
 		return &root;
 	}
-	if (node && node->isStale) {
-		server->forget(node->fid);  // The server does not know it
-		node->fid = fid;
-		node->isStale = false;
-		node->isWatched = attributes.isWatched;
-	} else if (node) {
+	if (node && node->fid != NoFid && !node->isStale) {
 		server->clunk(fid);
+		touch(*node);
 	} else {
-		node = new Node;
-		node->fid = fid;
+		if (!node) node = new Node;
+		if (node->fid != NoFid) server->forget(node->fid);  // The server does not know it
+		leaveAwake(*node);
+		setAwake(*node, fid);
 		node->isWatched = attributes.isWatched;
 	}
 	node->attributes = attributes;
@@ -1440,6 +1641,7 @@ void replyOpened(Question const& request, OpenFile* file, fuse_file_info const& 
 void lookup(Question const& request, fuse_ino_t parent, char const* name) {
 	std::lock_guard lock{state};
 	auto& directory = *nodeOf(parent);
+	touch(directory);
 	if (hasKnownNames(directory) && directory.names->find(name) == directory.names->end()) {
 		replyMissing(request, options.kernelTime);
 		return;
@@ -1451,10 +1653,14 @@ void lookup(Question const& request, fuse_ino_t parent, char const* name) {
 		}
 		if (auto* const node = lastChild(directory, name); node && isKnown(*node)) {
 			++node->lookups;
+			touch(*node);
 			auto const entry = entryOf(*node, directory, name);
 			fuse_reply_entry(request, &entry);
 			return;
 		}
+	}
+	if (!areAwake(request, {&directory}, [=, name = std::string{name}] { lookup(request, parent, name.c_str()); })) {
+		return;
 	}
 	auto const fid = server->newFid();
 	auto requests = together(walk(directory.fid, fid, name), getAttrAndWatch(fid));
@@ -1533,7 +1739,7 @@ std::deque<Forgotten> forgotten;
 void deleteForgotten() {
 	while (!forgotten.empty()) {
 		auto& [node, number, isQuiet] = forgotten.front();
-		if (node->isWriting() || !node->written.empty()) return;
+		if (node->isWriting() || !node->written.empty() || node->pins > 0) return;
 		if (!isQuiet) {
 			isQuiet = true;
 			number = server->lastNumber();
@@ -1543,7 +1749,7 @@ void deleteForgotten() {
 		forgotten.pop_front();
 		if (old->isStale) {
 			server->forget(old->fid);
-		} else {
+		} else if (old->fid != NoFid) {
 			server->clunk(old->fid);
 		}
 		delete old;
@@ -1557,6 +1763,7 @@ void forgetNode(fuse_ino_t inode, uint64_t lookups) {
 	node->lookups -= std::min(lookups, node->lookups);
 	if (node->lookups > 0) return;
 	nodes.erase(node->attributes.st_ino);
+	leaveAwake(*node);
 	dropAhead(*node);
 	forgotten.push_back({node, server->lastNumber(), false});
 	deleteForgotten();
@@ -1573,8 +1780,12 @@ void forgetMulti(fuse_req_t request, size_t count, fuse_forget_data* forgets) {
 void getattr(Question const& request, fuse_ino_t inode, fuse_file_info*) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
+	touch(*node);
 	if (isKnown(*node)) {
 		fuse_reply_attr(request, &node->attributes, timeOf(*node));
+		return;
+	}
+	if (!areAwake(request, {node}, [=] { getattr(request, inode, nullptr); })) {
 		return;
 	}
 	onceWritten(*node, [=] {
@@ -1602,6 +1813,9 @@ void setattr(Question const& request, fuse_ino_t inode, struct stat* wanted, int
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
 	auto const asked = *wanted;
+	if (!areAwake(request, {node}, [=] { auto copy = asked; setattr(request, inode, &copy, what, nullptr); })) {
+		return;
+	}
 	auto const change = [=] {
 		++node->changes;
 		changed(*node);
@@ -1751,6 +1965,9 @@ void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
 	auto const opened = *info;
+	if (!areAwake(request, {node}, [=] { auto copy = opened; open(request, inode, &copy); })) {
+		return;
+	}
 	bool const isTruncated = (opened.flags & O_TRUNC) != 0;  // libfuse has the kernel leave that to this program
 	bool const isRead = (opened.flags & O_ACCMODE) == O_RDONLY && !isTruncated;
 	if (isRead && !node->places.empty()) {
@@ -1824,10 +2041,16 @@ void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 void create(Question const& request, fuse_ino_t parent, char const* name, mode_t mode, fuse_file_info* info) {
 	auto const opened = *info;
 	std::lock_guard lock{state};
-	auto const parentFid = nodeOf(parent)->fid;
+	auto* const directory = nodeOf(parent);
+	if (!areAwake(request, {directory}, [=, name = std::string{name}] {
+		auto copy = opened;
+		create(request, parent, name.c_str(), mode, &copy);
+	})) {
+		return;
+	}
+	auto const parentFid = directory->fid;
 	auto const fid = server->newFid();
 	auto const nodeFid = server->newFid();
-	auto* const directory = nodeOf(parent);
 	aboutToChange(*directory, name);
 	changeNames(*directory, name, true);  // Even if it fails: then somebody else may have created it
 	server->send(together(walk(parentFid, fid),
@@ -2044,17 +2267,30 @@ void makeNode(Question const& request, fuse_ino_t parent, char const* name, Requ
 }
 void mkdir(Question const& request, fuse_ino_t parent, char const* name, mode_t mode) {
 	std::lock_guard lock{state};
+	if (!areAwake(request, {nodeOf(parent)},
+			[=, name = std::string{name}] { mkdir(request, parent, name.c_str(), mode); })) {
+		return;
+	}
 	makeNode(request, parent, name, std::move(Request{MkDir}.add(nodeOf(parent)->fid).add(name)
 			.add(uint32_t{mode & 07777}).add(uint32_t{getgid()})));
 }
 void symlink(Question const& request, char const* target, fuse_ino_t parent, char const* name) {
 	std::lock_guard lock{state};
+	if (!areAwake(request, {nodeOf(parent)}, [=, target = std::string{target}, name = std::string{name}] {
+		symlink(request, target.c_str(), parent, name.c_str());
+	})) {
+		return;
+	}
 	makeNode(request, parent, name, std::move(Request{Symlink}.add(nodeOf(parent)->fid).add(name).add(target)
 			.add(uint32_t{getgid()})));
 }
 void link(Question const& request, fuse_ino_t inode, fuse_ino_t parent, char const* name) {
 	std::lock_guard lock{state};
 	auto* const node = nodeOf(inode);
+	if (!areAwake(request, {node, nodeOf(parent)},
+			[=, name = std::string{name}] { link(request, inode, parent, name.c_str()); })) {
+		return;
+	}
 	changed(*node);
 	makeNode(request, parent, name, std::move(Request{Link}.add(nodeOf(parent)->fid).add(node->fid).add(name)),
 			node->attributes.st_ino);
@@ -2064,6 +2300,9 @@ void readlink(Question const& request, fuse_ino_t inode) {
 	auto* const node = nodeOf(inode);
 	if (!node->target.empty() && isKnown(*node)) {
 		fuse_reply_readlink(request, node->target.c_str());
+		return;
+	}
+	if (!areAwake(request, {node}, [=] { readlink(request, inode); })) {
 		return;
 	}
 	server->send(together(std::move(Request{ReadLink}.add(node->fid))), [=](Responses& responses) {
@@ -2078,6 +2317,10 @@ void readlink(Question const& request, fuse_ino_t inode) {
 void removeName(Question const& request, fuse_ino_t parent, char const* name, uint32_t flags) {
 	std::lock_guard lock{state};
 	auto* directory = nodeOf(parent);
+	if (!areAwake(request, {directory},
+			[=, name = std::string{name}] { removeName(request, parent, name.c_str(), flags); })) {
+		return;
+	}
 	aboutToChange(*directory, name);
 	replyRemoved(request, *directory, name, std::move(Request{UnlinkAt}.add(directory->fid).add(name).add(flags)),
 			[directory, name = std::string{name}] {
@@ -2096,6 +2339,11 @@ void rename(Question const& request, fuse_ino_t parent, char const* name, fuse_i
 	auto* from = nodeOf(parent);
 	auto* to = nodeOf(newParent);
 	std::lock_guard lock{state};
+	if (!areAwake(request, {from, to}, [=, name = std::string{name}, newName = std::string{newName}] {
+		rename(request, parent, name.c_str(), newParent, newName.c_str(), flags);
+	})) {
+		return;
+	}
 	aboutToChange(*from, name);
 	aboutToChange(*to, newName);
 	changeNames(*to, newName, true);
@@ -2142,6 +2390,19 @@ void finishDirectory(OpenDirectory* directory) {
 	}
 }
 
+void takeListing(OpenDirectory* directory, Response& response);
+
+void askForListing(OpenDirectory* directory, uint64_t from) {
+	directory->next.reset();
+	++directory->pending;
+	server->send(together(std::move(Request{ReadDir}.add(directory->fid).add(from).add(ListingSize))),
+			[=](Responses& responses) {
+		--directory->pending;
+		responses[0].error() ? void(directory->error = EIO) : takeListing(directory, responses[0]);
+		finishDirectory(directory);
+	});
+}
+
 /// Take a part of the listing, and ask for the attributes of all its entries and for the next part at once.
 void takeListing(OpenDirectory* directory, Response& response) {
 	auto const size = response.get<uint32_t>();
@@ -2155,6 +2416,7 @@ void takeListing(OpenDirectory* directory, Response& response) {
 		return;
 	}
 	if (directory->isReleased) return;  // The kernel may have forgotten the node
+	makeRoom();
 	uint64_t next = 0;
 	std::vector<Request> requests;
 	size_t const first = directory->entries.size();
@@ -2167,7 +2429,9 @@ void takeListing(OpenDirectory* directory, Response& response) {
 		entry.type = response.get<uint8_t>();
 		entry.name = response.bytes(response.get<uint16_t>());
 		left -= static_cast<uint32_t>(std::min<size_t>(left, 24 + entry.name.size()));
-		if (entry.name != "." && entry.name != "..") {
+		// If there are too many fids, the kernel has to look the others up one by one
+		bool const hasRoom = server->countFids() < options.maxFids + options.maxFids / 4;
+		if (entry.name != "." && entry.name != ".." && hasRoom) {
 			entry.fid = server->newFid();
 			requests.push_back(walk(directory->node->fid, entry.fid, entry.name));
 			requests.push_back(getAttrAndWatch(entry.fid));
@@ -2177,14 +2441,13 @@ void takeListing(OpenDirectory* directory, Response& response) {
 	}
 	size_t const last = directory->entries.size();
 
-	// The next part is likely to be empty. It is needed to know that, but nothing has to wait for it to be sent.
-	++directory->pending;
-	server->send(together(std::move(Request{ReadDir}.add(directory->fid).add(next).add(ListingSize))),
-			[=](Responses& responses) {
-		--directory->pending;
-		responses[0].error() ? void(directory->error = EIO) : takeListing(directory, responses[0]);
-		finishDirectory(directory);
-	});
+	// The next part is likely to be empty. It is needed to know that, but nothing has to wait for it to be sent. In a very
+	// large directory, the program takes what is here first, as each entry has a fid until then
+	if (last - std::min(last, directory->taken) < options.maxFids / 4) {
+		askForListing(directory, next);
+	} else {
+		directory->next = next;
+	}
 	if (requests.empty()) return;
 	++directory->pending;
 	server->send(std::move(requests), [=](Responses& responses) {
@@ -2218,8 +2481,10 @@ void replyOpened(Question const& request, OpenDirectory* directory, fuse_file_in
 void opendir(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	auto const opened = *info;
 	std::lock_guard lock{state};
-	auto* directory = new OpenDirectory;
-	directory->node = nodeOf(inode);
+	if (!areAwake(request, {nodeOf(inode)}, [=] { auto copy = opened; opendir(request, inode, &copy); })) {
+		return;
+	}
+	auto* directory = new OpenDirectory{nodeOf(inode)};
 	directory->since = changeCount;
 	if (directory->node->listing && hasKnownNames(*directory->node)) {
 		directory->entries = *directory->node->listing;
@@ -2248,9 +2513,9 @@ void opendir(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	});
 }
 
-void list(Question const& request, size_t size, off_t offset, fuse_file_info* info, bool withAttributes) {
+void list(Question const& request, size_t size, off_t offset, OpenDirectory* directory, bool withAttributes) {
 	std::lock_guard lock{state};
-	auto* directory = reinterpret_cast<OpenDirectory*>(info->fh);
+	directory->taken = std::max(directory->taken, static_cast<size_t>(offset));
 	auto const reply = [=] {
 		if (request.isAnswered()) return;
 		if (directory->error) {
@@ -2282,10 +2547,17 @@ void list(Question const& request, size_t size, off_t offset, fuse_file_info* in
 			} else if (withAttributes && knownChild(*directory->node, entry.name)) {
 				if (auto* const node = lastChild(*directory->node, entry.name); node && isKnown(*node)) {
 					++node->lookups;
+					touch(*node);
 					known = entryOf(*node, *directory->node, entry.name);
 				}
 			}
 			used += add();
+		}
+		if (used == 0 && directory->next) {
+			directory->taken = directory->entries.size();
+			directory->waiting.push_back([=] { list(request, size, offset, directory, withAttributes); });
+			askForListing(directory, *directory->next);
+			return;
 		}
 		fuse_reply_buf(request, data.data(), used);
 	};
@@ -2296,10 +2568,10 @@ void list(Question const& request, size_t size, off_t offset, fuse_file_info* in
 	}
 }
 void readdir(Question const& request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* info) {
-	list(request, size, offset, info, false);
+	list(request, size, offset, reinterpret_cast<OpenDirectory*>(info->fh), false);
 }
 void readdirplus(Question const& request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* info) {
-	list(request, size, offset, info, true);
+	list(request, size, offset, reinterpret_cast<OpenDirectory*>(info->fh), true);
 }
 void releasedir(Question const& request, fuse_ino_t, fuse_file_info* info) {
 	auto* directory = reinterpret_cast<OpenDirectory*>(info->fh);
@@ -2311,7 +2583,11 @@ void releasedir(Question const& request, fuse_ino_t, fuse_file_info* info) {
 
 void statfs(Question const& request, fuse_ino_t inode) {
 	std::lock_guard lock{state};
-	server->send(together(std::move(Request{Statfs}.add(nodeOf(inode ? inode : FUSE_ROOT_ID)->fid))),
+	auto* const node = nodeOf(inode ? inode : FUSE_ROOT_ID);
+	if (!areAwake(request, {node}, [=] { statfs(request, inode); })) {
+		return;
+	}
+	server->send(together(std::move(Request{Statfs}.add(node->fid))),
 			[=](Responses& responses) {
 		auto& response = responses[0];
 		if (int const error = response.error()) {
@@ -2844,6 +3120,7 @@ std::shared_ptr<Recovery> planRecovery() {
 	forgetAll();
 	auto const now = Clock::now();
 	std::unordered_map<uint64_t, std::vector<uint64_t>> children;
+	std::vector<Node*> found;
 	for (auto const& [inode, node] : nodes) {
 		if (!node) continue;
 		if (auto const ahead = std::exchange(node->ahead, {})) server->forget(ahead->fid);
@@ -2852,11 +3129,24 @@ std::shared_ptr<Recovery> planRecovery() {
 			node->unsafeUntil = now + 10 * UnsafeTime;
 		}
 		node->wroteAt = {};
-		if (node == &root) continue;
+		if (node == &root || node->fid == NoFid) continue;
 		node->isStale = true;
-		if (!node->places.empty()) children[node->places.back().directory].push_back(inode);
+		found.push_back(node);
 	}
-	for (auto const& each : forgotten) each.node->isStale = true;
+	// Files that are asleep can stay so, but not the directories of others
+	for (size_t i = 0; i < found.size(); ++i) {
+		auto const& places = found[i]->places;
+		if (!places.empty()) children[places.back().directory].push_back(found[i]->attributes.st_ino);
+		for (auto const& place : places) {
+			auto const above = nodes.find(place.directory);
+			auto* const directory = above == nodes.end() ? nullptr : above->second;
+			if (!directory || directory->fid != NoFid) continue;
+			setAwake(*directory, server->newFid());
+			directory->isStale = true;
+			found.push_back(directory);
+		}
+	}
+	for (auto const& each : forgotten) each.node->isStale = each.node->fid != NoFid;
 	for (auto* const file : openFiles) {
 		if (now < file->node->unsafeUntil) file->isUnsafe = true;
 	}
@@ -2869,10 +3159,10 @@ std::shared_ptr<Recovery> planRecovery() {
 	while (!level.empty()) {
 		std::vector<uint64_t> next;
 		for (auto const inode : level) {
-			auto const found = children.find(inode);
-			if (found == children.end()) continue;
-			next.insert(next.end(), found->second.begin(), found->second.end());
-			children.erase(found);  // Each only once, whatever the parents are
+			auto const below = children.find(inode);
+			if (below == children.end()) continue;
+			next.insert(next.end(), below->second.begin(), below->second.end());
+			children.erase(below);  // Each only once, whatever the parents are
 		}
 		for (size_t at = 0; at < next.size(); at += MaxAtOnce) {
 			auto const end = next.begin() + static_cast<std::ptrdiff_t>(std::min(at + MaxAtOnce, next.size()));
@@ -2961,7 +3251,7 @@ void recoverNodes(std::shared_ptr<Recovery> const& plan) {
 		if (found == nodes.end() || !found->second || found->second->places.empty()) continue;  // Forgotten meanwhile
 		auto const* const node = found->second;
 		auto const parent = nodes.find(node->places.back().directory);
-		if (parent == nodes.end() || !parent->second || parent->second->isStale) continue;
+		if (parent == nodes.end() || !parent->second || parent->second->isStale || parent->second->fid == NoFid) continue;
 		auto const fid = node->fid;
 		sendRecovery(plan, together(walk(parent->second->fid, fid, node->places.back().name), getAttrAndWatch(fid)),
 				[=](Responses& responses) {
@@ -3245,7 +3535,8 @@ constexpr helper_option KnownOptions[] = {
 	{"allow_other", 0}, {"allow-other", 0}, {"foreground", 0}, {"debug", 0}, {"sync-on-close", 0},
 	{"no-batch", 0}, {"no-prefetch", 0}, {"no-write-behind", 0}, {"no-known-names", 0}, {"no-open-ahead", 0},
 	{"no-server-checks", 0}, {"no-ordered", 0}, {"no-news", 0},
-	{"reconnect", 1}, {"spin", 1}, {"window", 1}, {"timeout", 1}, {"remember", 1}, {"silence", 1}, {"kernel-time", 1},
+	{"reconnect", 1}, {"max-fids", 1}, {"spin", 1}, {"window", 1}, {"timeout", 1}, {"remember", 1}, {"silence", 1},
+	{"kernel-time", 1},
 	{nullptr, 0}
 };
 
@@ -3262,6 +3553,11 @@ int setNumber(unsigned& dest, char const* name, char const* value, unsigned long
 	if (parse_number(value, 0, max, &number) != 0) return fail(e, "invalid %s: %s", name, value);
 	dest = static_cast<unsigned>(number);
 	return 0;
+}
+
+int setMaxFids(char const* value, error* e) {
+	if (setNumber(options.maxFids, "max-fids", value, 1U << 30, e) != 0) return -1;
+	return options.maxFids < 64 ? fail(e, "invalid max-fids: %s", value) : 0;
 }
 
 int setSeconds(double& dest, std::string_view name, char const* value, error* e) {
@@ -3296,6 +3592,7 @@ int setOption(void* context, char const* text, char const* value, error* e) {
 	else if (name == "no-ordered") options.ordered = false;
 	else if (name == "no-news") options.news = false;
 	else if (name == "reconnect") return setNumber(options.reconnect, text, value, 7 * 86400, e);
+	else if (name == "max-fids") return setMaxFids(value, e);
 	else if (name == "spin") return setNumber(options.spin, text, value, 1'000'000, e);
 	else if (name == "window") return setNumber(options.window, text, value, 64, e);
 	else if (name == "timeout") return setSeconds(options.timeout, name, value, e);

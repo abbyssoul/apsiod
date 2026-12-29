@@ -42,7 +42,7 @@ using namespace apsiod;
 
 namespace {
 
-/// Fids of one client. A client that caches keeps one for each file that it has seen.
+/// Fids of one client. A client that caches keeps one for each file that it remembers: mount.9pfuse up to 48 * 1024.
 constexpr uint32 MaxFids = 64 * 1024;
 
 constexpr char VersionText[] = APSIOD_VERSION;
