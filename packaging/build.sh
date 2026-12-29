@@ -19,6 +19,8 @@ apt-get install -qy --no-install-recommends software-properties-common gpg gpg-a
 add-apt-repository -y ppa:ubuntu-toolchain-r/test > /dev/null
 apt-get update -q
 apt-get install -qy --no-install-recommends gcc-13 g++-13 > /dev/null
+# Meson, for libfuse on arm64, does not use $CC but "gcc"
+update-alternatives --quiet --install /usr/bin/gcc gcc /usr/bin/gcc-13 100 --slave /usr/bin/g++ g++ /usr/bin/g++-13
 python3 -m pip install --quiet conan==2.34.0 ninja==1.13.0
 
 export CC=gcc-13 CXX=g++-13 CONAN_HOME=/cache/conan DEPS_WORK=/cache/deps
