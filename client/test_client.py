@@ -28,7 +28,9 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -158,14 +160,7 @@ def is_free(how, *arguments):
 NOW = fcntl.LOCK_EX | fcntl.LOCK_NB
 
 
-class Fuse9pTest(test_apsiod.DaemonTestCase):
-
-    second = None
-
-    def setUp(self):
-        super().setUp()
-        self.start(self.tls_settings())
-        self.mount_from(self.port)
+class MountTestCase(test_apsiod.DaemonTestCase):
 
     def mount_from(self, port, name="mount", options=()):
         self.mount = self.path(name)
@@ -175,6 +170,22 @@ class Fuse9pTest(test_apsiod.DaemonTestCase):
                         f"--ca={files['servers.crt']}", f"--port={port}", *OPTIONS, *options, "127.0.0.1:/home",
                         self.mount], check=True, timeout=20)
         self.addCleanup(subprocess.run, ["fusermount3", "-uz", self.mount], check=True)
+
+    def here(self, name):
+        return os.path.join(self.mount, name)
+
+    def there(self, name):
+        return os.path.join(self.home, name)
+
+
+class Fuse9pTest(MountTestCase):
+
+    second = None
+
+    def setUp(self):
+        super().setUp()
+        self.start(self.tls_settings())
+        self.mount_from(self.port)
 
     @unittest.skipIf("--no-write-behind" in OPTIONS, "every write waits")
     def test_writes_keep_flowing(self):
@@ -455,12 +466,6 @@ class Fuse9pTest(test_apsiod.DaemonTestCase):
         log = get(self.there("log"))
         self.assertEqual(sorted(b"%s%03d" % (name, index) for name in (b"a", b"b", b"c", b"d") for index in range(100)),
                          sorted(log[at:at + 4] for at in range(0, len(log), 4)))
-
-    def here(self, name):
-        return os.path.join(self.mount, name)
-
-    def there(self, name):
-        return os.path.join(self.home, name)
 
     def test_large_files(self):
         data = os.urandom(9_000_001)
@@ -1524,6 +1529,153 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         begin = time.monotonic()
         self.assertEqual(1, os.stat(self.here("d39/f199")).st_size)
         self.assertLess(time.monotonic() - begin, 5)
+
+
+class HostileServer:
+    """Speaks 9P2000.L for one connection, and answers as a server would that wants to harm its clients.
+
+    The directory has "a" and "b" with the same inode number, and the directory "many".
+    """
+
+    def __init__(self, renumbers=False, entries=0, pushes_news=False):
+        self.renumbers = renumbers  # Whether "a" gets another inode number after the first question
+        self.entries = entries  # Of "many", all in one answer, whatever the client asks for
+        self.pushes_news = pushes_news  # Whether it answers a request for news before anything else
+        self.names = {}  # By fid
+        self.questions = 0  # About "a"
+        self.news = None
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.connection = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        for each in (self.listener, self.connection):
+            with contextlib.suppress(OSError, AttributeError):
+                each.shutdown(socket.SHUT_RDWR)
+        self.thread.join(10)
+        self.listener.close()
+
+    def run(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(test_apsiod.CERTIFICATES["server.crt"], test_apsiod.CERTIFICATES["server.key"])
+        with contextlib.suppress(OSError):  # The client may leave whenever it likes
+            with context.wrap_socket(self.listener.accept()[0], server_side=True) as self.connection:
+                with self.connection.makefile("rb") as stream:
+                    while len(head := stream.read(7)) == 7:
+                        size, kind, tag = struct.unpack("<IBH", head)
+                        self.answer(kind, tag, stream.read(size - 7))
+
+    def send(self, kind, tag, body=b""):
+        self.connection.sendall(struct.pack("<IBH", 7 + len(body), kind, tag) + body)
+
+    def answer(self, kind, tag, body):
+        fid = struct.unpack_from("<I", body)[0]
+        if kind == 100:
+            version = b"9P2000.L+ordered" + (b"+changes" if self.pushes_news else b"")
+            self.send(101, tag, struct.pack("<IH", 1 << 20, len(version)) + version)
+        elif kind == 104:
+            self.names[fid] = "/"
+            self.send(105, tag, bytes(13))
+        elif kind == 110:
+            new_fid, count = struct.unpack_from("<IH", body, 4)
+            self.names[new_fid] = body[12:].decode() if count else self.names[fid]
+            self.send(111, tag, struct.pack("<H", count) + bytes(13 * count))
+        elif kind == 24:
+            if self.news is not None:
+                self.send(117, self.news, bytes(4))
+                self.news = None
+                time.sleep(0.5)  # For the client to go on without this answer
+            self.send(25, tag, self.attributes(self.names[fid]))
+        elif kind == 116 and self.pushes_news and self.news is None:
+            self.news = tag
+        elif kind == 116:
+            pass  # Nothing has changed
+        elif kind == 12:
+            self.send(13, tag, bytes(17))
+        elif kind == 40:
+            entries = b""
+            if struct.unpack_from("<Q", body, 4)[0] == 0:
+                entries = b"".join(bytes(13) + struct.pack("<QBH", at + 1, 8, 0) for at in range(self.entries))
+            self.send(41, tag, struct.pack("<I", len(entries)) + entries)
+        elif kind in (76, 120):
+            self.send(kind + 1, tag)
+        else:
+            self.send(7, tag, struct.pack("<I", errno.EOPNOTSUPP))
+
+    def attributes(self, name):
+        number = {"/": 1, "many": 2}.get(name, 100)
+        if name == "a":
+            self.questions += 1
+            if self.renumbers and self.questions > 1:
+                number = 200
+        mode = stat.S_IFDIR | 0o755 if name in ("/", "many") else stat.S_IFREG | 0o644
+        return struct.pack("<QBIQIIIQQQQQ", 0x7ff, 0, 0, number, mode, os.getuid(), os.getgid(), 1, 0, 5, 4096, 1) \
+            + bytes(96)
+
+
+class HostileServerTest(MountTestCase):
+    """Whatever a server answers, a client may refuse it, but must not crash or use memory that is not its own."""
+
+    def mount_hostile(self, **behaviour):
+        server = HostileServer(**behaviour)
+        self.addCleanup(server.close)
+        self.mount_from(server.port, options=("--timeout=0", "--reconnect=0"))
+
+    def run_there(self, script):
+        """The output of a program in the mount, or the name of the error that it got."""
+        process = subprocess.run([sys.executable, "-c", f"""if True:
+            import errno, os, sys
+            os.chdir(sys.argv[1])
+            try:
+                print({script})
+            except OSError as error:
+                print(errno.errorcode[error.errno])
+            """, self.mount], capture_output=True, text=True, timeout=20, check=False)
+        return process.stdout.strip() or process.stderr
+
+    def test_number_of_a_file_can_not_change(self):
+        self.mount_hostile(renumbers=True)
+        for _ in range(2):
+            self.assertIn(self.run_there("os.stat('a').st_size"), ("5", "EIO"))
+        self.assertEqual("None", self.run_there("os.unlink('a')"))
+        time.sleep(0.3)  # Now the kernel has forgotten it, and the client too
+        for _ in range(3):  # If the kernel remembers it still, "b" is the same file
+            self.assertIn(self.run_there("os.stat('b').st_size"), ("5", "EIO"))
+
+    def test_listing_can_not_be_larger_than_asked_for(self):
+        self.mount_hostile(entries=43000)
+        self.assertEqual("EIO", self.run_there("os.listdir('many')"))
+        self.assertEqual("5", self.run_there("os.stat('b').st_size"))
+
+    @unittest.skipUnless(HAS_NEWS, "the client does not ask for news")
+    def test_news_can_not_replace_another_answer(self):
+        self.mount_hostile(pushes_news=True)
+        self.assertEqual("5", self.run_there("os.stat('b').st_size"))
+
+
+class ManyRequestsTest(MountTestCase):
+
+    def test_many_large_directories_at_once(self):
+        """Together they need more requests than there are tags."""
+        self.start(self.tls_settings())
+        self.mount_from(self.port)
+        count, size = 22, 2500  # The server allows 65,536 files at a time
+        for directory in range(count):
+            os.mkdir(self.there(f"d{directory}"))
+            for index in range(size):
+                put(self.there(f"d{directory}/{index}"), b"")
+        listing = """
+            input()
+            names = {entry.name for entry in os.scandir(sys.argv[1]) if entry.stat().st_size == 0}
+            say(names == {str(index) for index in range(int(sys.argv[2]))})
+            """
+        programs = [program(self, listing, self.here(f"d{directory}"), str(size)) for directory in range(count)]
+        for each in programs:
+            each.stdin.write("\n")
+            each.stdin.flush()
+        self.assertEqual(["True\n"] * count, [each.stdout.readline() for each in programs])
 
 
 if __name__ == "__main__":

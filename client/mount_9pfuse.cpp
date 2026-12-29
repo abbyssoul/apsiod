@@ -84,6 +84,7 @@ constexpr unsigned MaxWritesBehind = 8;         ///< Of one file: how many a pro
 constexpr uint32_t NoFid = ~0U;
 constexpr uint64_t AllAttributes = 0x7ff;
 constexpr uint64_t WatchAttribute = uint64_t{1} << 63;  ///< Asks the server to tell when the file changes
+constexpr uint32_t ListingSize = MessageSize / 16;  ///< Of a directory at once. Each entry needs two tags
 constexpr uint32_t NewsSize = 4 * 1024;         ///< Half of what libapsio sends at most
 constexpr std::chrono::seconds SetUpLimit{30};  ///< For the server to answer while connecting again
 /// Afterwards the system of the server has written changes to its disk by itself: Linux does that after 30 s
@@ -346,6 +347,7 @@ public:
 			if (_fd >= 0) close(_fd.exchange(-1));
 			_unsent.clear();
 			_waiting.clear();
+			_withoutTags.clear();
 			giveTags();
 			for (auto each = _unanswered.begin(); each != _unanswered.end();) {
 				auto const batch = each->second;
@@ -375,6 +377,7 @@ public:
 	void failAll() {
 		std::lock_guard lock{state};
 		_isParked = _isGivenUp = true;
+		_withoutTags.clear();
 		while (!_unanswered.empty()) {
 			auto const batch = _unanswered.begin()->second;
 			_unanswered.erase(_unanswered.begin());
@@ -464,6 +467,7 @@ public:
 		_waiting.erase(found);
 		_freeTags.push_back(tag);
 		complete(batch, index, Response{static_cast<uint8_t>(head[4]), std::move(body)});
+		transmitWaiting();
 		return true;
 	}
 
@@ -516,23 +520,39 @@ private:
 		for (int tag = Tags; tag > 0; --tag) _freeTags.push_back(static_cast<uint16_t>(tag));
 	}
 
-	/// Send a batch, or send it again.
+	/// Which requests of a batch have to be sent. What has made something must not do it again: that would be an error.
+	static std::vector<size_t> findWanted(Batch& batch) {
+		std::vector<size_t> wanted;
+		for (size_t i = 0; i < batch.requests.size(); ++i) {
+			auto const type = batch.requests[i].type();
+			bool const isMaking = type == MkDir || type == Symlink || type == Link;
+			bool const isDone = batch.isAnswered[i] && isMaking && !batch.responses[i].error();
+			if (!isDone) wanted.push_back(i);
+		}
+		return wanted;
+	}
+
+	/// Send a batch, or send it again. If there are not enough tags, it waits, and so do all that come after it: the
+	/// server has to get them in this order.
 	void transmit(std::shared_ptr<Batch> const& batch) {
+		_withoutTags.emplace_back(batch, findWanted(*batch));
+		transmitWaiting();
+	}
+	void transmitWaiting() {
+		while (!_withoutTags.empty()) {
+			auto const needed = options.batch ? _withoutTags.front().second.size() : 1;
+			if (_freeTags.size() < needed) return;
+			auto const [batch, wanted] = std::move(_withoutTags.front());
+			_withoutTags.pop_front();
+			transmitNow(batch, wanted);
+		}
+	}
+	void transmitNow(std::shared_ptr<Batch> const& batch, std::vector<size_t> const& wanted) {
 		batch->sent = Clock::now();
 		batch->isRepeated = batch->isSent;
 		batch->isSent = true;
-		batch->received = 0;
-		std::vector<size_t> wanted;
-		for (size_t i = 0; i < batch->requests.size(); ++i) {
-			auto const type = batch->requests[i].type();
-			// What has made something must not do it again: that would be an error
-			if (batch->isAnswered[i] && (type == MkDir || type == Symlink || type == Link) && !batch->responses[i].error()) {
-				++batch->received;
-				continue;
-			}
-			batch->isAnswered[i] = false;
-			wanted.push_back(i);
-		}
+		batch->received = batch->requests.size() - wanted.size();
+		for (auto const i : wanted) batch->isAnswered[i] = false;
 		if (wanted.size() == 1 || !options.batch) {
 			write(prepare(batch, wanted[0]));  // No copy of what may be a large write
 			return;
@@ -577,6 +597,7 @@ private:
 		}, {Purpose::Recovery});
 	}
 
+	/// There has to be a free tag.
 	std::string const& prepare(std::shared_ptr<Batch> const& batch, size_t index) {
 		auto const tag = _freeTags.front();
 		_freeTags.pop_front();
@@ -689,6 +710,8 @@ private:
 	std::string          _unsent;
 	int                  _hasUnsent{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
 	std::deque<uint16_t> _freeTags;
+	/// Batches to be sent when enough of them are free, in this order, and which of their requests
+	std::deque<std::pair<std::shared_ptr<Batch>, std::vector<size_t>>> _withoutTags;
 	std::vector<uint32_t> _freeFids;
 	uint32_t             _lastFid{0};
 	std::atomic<bool>    _isParked{false};     ///< Requests are kept, except those for recovery
@@ -1273,10 +1296,11 @@ bool readAttributes(Response& response, Attributes& to) {
 	return !response.isShort();
 }
 
-/// Take the attributes of a known node, that were asked for at 'since'.
+/// Take the attributes of a known node, that were asked for at 'since'. The number of a file never changes: nodes are
+/// found by it, so with another one, a node would be deleted that is still in use.
 bool readAttributes(Response& response, Node& node, uint64_t since) {
 	Attributes attributes;
-	if (!readAttributes(response, attributes)) return false;
+	if (!readAttributes(response, attributes) || attributes.st_ino != node.attributes.st_ino) return false;
 	node.attributes = attributes;
 	node.kernelSize = std::min(node.kernelSize, attributes.st_size);
 	if (attributes.isWatched) node.isWatched = true;
@@ -2126,6 +2150,10 @@ void takeListing(OpenDirectory* directory, Response& response) {
 		directory->isComplete = true;
 		return;
 	}
+	if (size > ListingSize) {  // More than was asked for
+		directory->error = EIO;
+		return;
+	}
 	if (directory->isReleased) return;  // The kernel may have forgotten the node
 	uint64_t next = 0;
 	std::vector<Request> requests;
@@ -2151,7 +2179,7 @@ void takeListing(OpenDirectory* directory, Response& response) {
 
 	// The next part is likely to be empty. It is needed to know that, but nothing has to wait for it to be sent.
 	++directory->pending;
-	server->send(together(std::move(Request{ReadDir}.add(directory->fid).add(next).add(MessageSize / 16))),
+	server->send(together(std::move(Request{ReadDir}.add(directory->fid).add(next).add(ListingSize))),
 			[=](Responses& responses) {
 		--directory->pending;
 		responses[0].error() ? void(directory->error = EIO) : takeListing(directory, responses[0]);
@@ -2202,7 +2230,7 @@ void opendir(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	directory->fid = server->newFid();
 	server->send(together(walk(directory->node->fid, directory->fid),
 			std::move(Request{LOpen}.add(directory->fid).add(uint32_t{O_RDONLY | O_DIRECTORY})),
-			std::move(Request{ReadDir}.add(directory->fid).add(uint64_t{0}).add(MessageSize / 16))),
+			std::move(Request{ReadDir}.add(directory->fid).add(uint64_t{0}).add(ListingSize))),
 			[=](Responses& responses) {
 		int error = responses[0].error();
 		if (error) {
@@ -3012,7 +3040,8 @@ std::string negotiate(char const* version) {
 	return server->receiveOne() ? answer : std::string{};
 }
 
-/// Agree on the version and attach the root. The only place that waits for the server.
+/// Agree on the version and attach the root. The only place that waits for the server. Nothing else may be asked
+/// meanwhile, as the next answer has to be the one that is waited for.
 bool attach(char const* user, char const* tree) {
 	bool isAccepted = false;
 	auto const proposed = options.news ? "9P2000.L+ordered+changes" : "9P2000.L+ordered";
@@ -3039,12 +3068,16 @@ bool attach(char const* user, char const* tree) {
 		server->send(together(walk(root.fid, newsFid, "/changes")),
 				[&](Responses& responses) { options.news = !responses[0].error(); }, {Purpose::Recovery});
 		if (!server->receiveOne()) return false;
-		if (options.news) listen();
 	}
-	server->send(together(getAttrAndWatch(root.fid)),
-			[&](Responses& responses) { isAccepted = readAttributes(responses[0], root, changeCount); },
-			{Purpose::Recovery});
-	return server->receiveOne() && isAccepted;
+	server->send(together(getAttrAndWatch(root.fid)), [&](Responses& responses) {
+		Attributes attributes;
+		isAccepted = readAttributes(responses[0], attributes);
+		root.attributes = attributes;
+		root.isWatched = attributes.isWatched;
+	}, {Purpose::Recovery});
+	if (!server->receiveOne() || !isAccepted) return false;
+	if (options.news) listen();
+	return true;
 }
 
 /// The same for a new connection to a server that has to be able to do the same, and with the same fids. Returns what
