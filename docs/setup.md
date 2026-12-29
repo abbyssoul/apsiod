@@ -24,7 +24,8 @@ sudo install -m 600 -o alice server.key /etc/apsiod/alice.key
 
 Alice can read the key of the server then, and could pretend to be it. With [a gateway](#several-users) she can not.
 
-Copy the [example](example.conf) to `/etc/apsiod/alice.conf` and change it. Then check it, and start:
+The examples are in `/usr/share/apsiod/examples`, or in `/usr/local/share/apsiod/examples` if you did not install a .deb
+package. Copy [example.conf](example.conf) to `/etc/apsiod/alice.conf` and change it. Then check it, and start:
 
 ```shell
 sudo -u alice apsiod --check --config /etc/apsiod/alice.conf
@@ -80,7 +81,7 @@ sudo install -m 644 server.crt users-ca.crt /etc/apsiod
 sudo install -m 600 -o apsiod server.key /etc/apsiod
 ```
 
-Copy the examples for the [gateway](gateway.conf) and the [users](users.conf) to `/etc/apsiod`, and change them. The
+Copy the examples [gateway.conf](gateway.conf) and [users.conf](users.conf) to `/etc/apsiod`, and change them. The
 second one is for all users: each gets the same shares, and `~` is their own home directory. Then:
 
 ```shell

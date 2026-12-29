@@ -109,7 +109,7 @@ for user in alice bob carol; do issue $user users clientAuth email:$user@example
 install -d /etc/apsiod
 install -m 644 server.crt users-ca.crt /etc/apsiod
 install -m 600 -o apsiod server.key /etc/apsiod
-examples=/usr/local/share/doc/apsiod
+examples=/usr/local/share/apsiod/examples
 install -m 644 $examples/gateway.conf $examples/users.conf /etc/apsiod
 echo "share: projects /run/projects" >> /etc/apsiod/users.conf
 

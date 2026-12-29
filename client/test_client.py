@@ -12,9 +12,9 @@
 #  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
-"""Use a mount of fuse9p, and compare with the files of the server. Not as root: FUSE lets every user mount.
+"""Use a mount of mount.9pfuse, and compare with the files of the server. Not as root: FUSE lets every user mount.
 
-  APSIOD=.../bin/apsiod FUSE9P=./fuse9p [OPTIONS="--no-batch --window=0"] python3 test_fuse9p.py
+  APSIOD=.../bin/apsiod FUSE9P=.../bin/mount.9pfuse [OPTIONS="--no-batch --window=0"] python3 test_client.py
 """
 
 import os
@@ -28,13 +28,13 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "../../test/integration"))
+sys.path.insert(0, os.path.join(HERE, "../test/integration"))
 
 # pylint: disable=wrong-import-position,unused-import
 import test_apsiod
 from test_apsiod import setUpModule, tearDownModule  # noqa: F401,E402
 
-FUSE9P = os.environ.get("FUSE9P", os.path.join(HERE, "fuse9p"))
+FUSE9P = os.environ.get("FUSE9P", os.path.join(HERE, "../build/Release/bin/mount.9pfuse"))
 OPTIONS = os.environ.get("OPTIONS", "").split()
 HAS_NEWS = not {"--no-news", "--no-ordered"} & set(OPTIONS)
 # Seconds after which the client asks for names and attributes again, or has learned of a change
@@ -127,6 +127,7 @@ class Fuse9pTest(test_apsiod.DaemonTestCase):
         writer = subprocess.Popen([sys.executable, "-c", """if True:
             import sys
             with open(sys.argv[1], "wb", buffering=0) as file:
+                print("open", flush=True)
                 input()
                 for index in range(20):
                     file.write(bytes([index]) * (1020 << 10))  # What the client sends at once
@@ -138,13 +139,17 @@ class Fuse9pTest(test_apsiod.DaemonTestCase):
         counter = threading.Thread(target=lambda: done.extend(writer.stdout), daemon=True)
 
         def wait_until_stuck():
+            deadline = time.monotonic() + 10
+            while not done and time.monotonic() < deadline:  # On a busy computer it takes long to begin
+                time.sleep(0.01)
             count = -1
             while count != len(done):
                 count = len(done)
                 time.sleep(0.3)
             return count
 
-        time.sleep(0.5)  # Now the answers to opening the file are here
+        self.assertEqual(b"open\n", writer.stdout.readline())
+        time.sleep(0.5)  # Now all answers to that are here
         slow.holds.set()
         counter.start()
         writer.stdin.write(b"\n")

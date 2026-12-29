@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ]; then
+	# Which services were enabled. The settings and private keys in /etc/apsiod stay: nobody else has them
+	for name in 'apsiod@?*.service' apsiod-gateway.service 'apsiod-user@?*.socket'; do
+		find /etc/systemd/system -mindepth 2 -maxdepth 2 -type l -path '*.wants/*' -name "$name" -delete 2>/dev/null || true
+	done
+	rmdir /etc/apsiod 2>/dev/null || true
+fi
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi

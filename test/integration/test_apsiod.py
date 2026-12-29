@@ -22,6 +22,7 @@ It needs the openssl command, to make certificates for each run.
 """
 
 import concurrent.futures
+import contextlib
 import hashlib
 import http.server
 import json
@@ -702,9 +703,12 @@ class ServeTest(DaemonTestCase):
                     self.assertTrue(data[part:part + len(received)] == received)
                 self.wait_for_log(daemon, "Client disconnected", 49)
                 if descriptors is not None:  # It keeps pipes to use them again, and one for the file
-                    pipes = sum(os.readlink(f"/proc/{daemon.pid}/fd/{fd}").startswith("pipe:")
-                                for fd in os.listdir(f"/proc/{daemon.pid}/fd"))
-                    self.assertGreaterEqual(descriptors + 1 + pipes, len(os.listdir(f"/proc/{daemon.pid}/fd")))
+                    links = []
+                    for descriptor in os.listdir(f"/proc/{daemon.pid}/fd"):
+                        with contextlib.suppress(FileNotFoundError):  # Closed since it was listed
+                            links.append(os.readlink(f"/proc/{daemon.pid}/fd/{descriptor}"))
+                    pipes = sum(link.startswith("pipe:") for link in links)
+                    self.assertGreaterEqual(descriptors + 1 + pipes, len(links))
                 self.stop(daemon)
 
     def test_stops_with_clients(self):

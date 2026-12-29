@@ -1,0 +1,20 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: apsiod-client
+Source: https://github.com/abbyssoul/apsiod
+Comment:
+ Both programs contain code of 9p-serial (GPL-2.0-or-later) and OpenSSL
+ (Apache-2.0). These fit together under version 3 of the GPL, so the programs as
+ a whole are distributed under GPL-3.0-or-later. mount.9pfuse also contains
+ libfuse (LGPL-2.1).
+ .
+ The complete source: https://github.com/abbyssoul/apsiod has the client, the
+ scripts that build it, the commit of https://github.com/abbyssoul/9p-serial
+ (ci/fetch-mount-helper.sh), and the versions of the libraries (conanfile.py).
+ GCC's libstdc++ and libgcc: GPL-3.0 with the GCC Runtime Library Exception.
+
+Files: *
+Copyright: 2026 Ivan Ryabov
+License: GPL-3.0-or-later
+ On Debian systems, the full text of the GNU General Public License version 3
+ can be found in /usr/share/common-licenses/GPL-3. It is also at
+ https://www.gnu.org/licenses/gpl-3.0.txt.

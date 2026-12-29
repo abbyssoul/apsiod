@@ -1,0 +1,145 @@
+name: Release
+
+# Builds the packages for Linux, installs and tests them, and publishes them as a release on GitHub if that is asked
+# for. Without "publish", it is a rehearsal: the packages are artifacts of the run. See docs/releasing.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without v, such as 1.2.3 or 1.2.3-rc1"
+        required: true
+        type: string
+      publish:
+        description: "Make the tag and the release after all tests"
+        required: true
+        default: false
+        type: boolean
+  pull_request:
+    paths: ['packaging/**', 'client/**', 'systemd/**', 'cmake/**', 'CMakeLists.txt', 'ci/fetch-mount-helper.sh', '.github/workflows/release.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${VERSION:-$(sed -n 's/^set(APSIOD_CORE_VERSION "\(.*\)")/\1/p' CMakeLists.txt)-rc0}
+          bash packaging/version.sh "$version"
+          if [ "$PUBLISH" = true ]; then
+            if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::Only main can be released"
+              exit 1
+            fi
+            if [ -n "$(git ls-remote --tags origin "refs/tags/v$version")" ]; then
+              echo "::error::There is a tag v$version already"
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Packages for ${{ matrix.arch }}
+    needs: preflight
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      # The directory belongs to root of the container, so the cache is an archive of its own
+      - uses: actions/cache@v6
+        with:
+          path: conan-cache.tar.zst
+          key: release-${{ matrix.arch }}-${{ hashFiles('conanfile.py', 'ci/*.sh', 'packaging/build.sh') }}
+      - name: Build and test
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          mkdir -p build/cache
+          [ ! -f conan-cache.tar.zst ] || sudo tar -C build/cache -xf conan-cache.tar.zst
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) packaging/container.sh "$VERSION"
+          [ -f conan-cache.tar.zst ] || sudo tar -C build/cache --zstd -cf conan-cache.tar.zst .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.arch }}
+          path: build/packages/*
+          if-no-files-found: error
+
+  install:
+    name: Install on ${{ matrix.image }} (${{ matrix.arch }})
+    needs: build
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image:
+          - docker.io/library/debian:12
+          - docker.io/library/debian:13
+          - docker.io/library/ubuntu:22.04
+          - docker.io/library/ubuntu:24.04
+          - registry.fedoraproject.org/fedora:latest
+        include:
+          - { arch: x86_64,  runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages-${{ matrix.arch }}
+          path: packages
+      - run: sudo packaging/test-install.sh packages ${{ matrix.image }}
+
+  publish:
+    name: Publish
+    needs: [preflight, build, install]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: packages
+          merge-multiple: true
+      - name: Checksums
+        working-directory: packages
+        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+      # Whoever downloads a file can check that it was built here: gh attestation verify <file> --repo abbyssoul/apsiod
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: packages/*
+      - name: Make the release
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          options=()
+          [[ $VERSION != *-* ]] || options+=(--prerelease)
+          gh release create "v$VERSION" packages/* --target "$GITHUB_SHA" --title "apsiod $VERSION" \
+            --notes-file packaging/release-notes.md --generate-notes "${options[@]}"

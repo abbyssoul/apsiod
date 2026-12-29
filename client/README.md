@@ -1,9 +1,12 @@
-# Trial: a 9P client that does not wait
+# A 9P client that does not wait
 
-`fuse9p` mounts files of an apsiod with FUSE, as a normal user. It is an experiment to find out whether 9P can be as
-fast as NFS. **Do not use it for files that matter**, see what is missing below. The reasons are in libapsio's
+`mount.9pfuse` mounts files of an apsiod with FUSE, as a normal user. It began as an experiment to find out whether 9P can
+be as fast as NFS. The reasons are in libapsio's
 [proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/fewer-round-trips.md), and the results in the
-[comparison with NFS](../../docs/nfs-comparison.md#a-client-that-does-not-wait).
+[comparison with NFS](../docs/nfs-comparison.md#a-client-that-does-not-wait), which calls it `fuse9p`.
+
+[How to install it](../docs/install.md), and [its manual page](mount.9pfuse.8). See [what is missing](#what-is-missing)
+before you rely on it.
 
 It speaks 9P2000.L over TLS. It is fast only with a server that promises to keep requests in order, see below.
 
@@ -24,13 +27,19 @@ It speaks 9P2000.L over TLS. It is fast only with a server that promises to keep
 
 ## Build and run
 
-It needs libfuse 3, OpenSSL, and `9p-serial` beside this repository, for its TLS code.
+It needs libfuse 3.17 or newer, and the sources of [9p-serial](https://github.com/abbyssoul/9p-serial) for its TLS code.
+That is under the GPL-2.0-or-later. With OpenSSL, the program as a whole is under the GPL-3.0-or-later. `mount.9ps` is
+built with it.
 
 ```shell
-make BUILD=/tmp
-/tmp/fuse9p --cert=me.crt --key=me.key --ca=servers.crt server:/home/me ~/mnt
+bash ci/fetch-mount-helper.sh
+./configure
+make client
+build/Release/bin/mount.9pfuse server:/home/me ~/mnt -o cert=me.crt,key=me.key,ca=servers.crt
 fusermount3 -u ~/mnt
 ```
+
+All options are in the manual page. These matter for speed, and can be given with `-o` too:
 
 | Option | Meaning |
 | --- | --- |
@@ -48,13 +57,13 @@ fusermount3 -u ~/mnt
 Tests, with an apsiod of the same machine:
 
 ```shell
-APSIOD=../../build/Release/bin/apsiod FUSE9P=/tmp/fuse9p python3 test_fuse9p.py
+make test-client
 ```
 
 ## Rules between client and server
 
 The client asks the server for `9P2000.L+ordered`, see libapsio's
-[ordered requests](https://github.com/abbyssoul/libapsio/blob/master/docs/ordered-requests.md), and says on start what it
+[ordered requests](https://github.com/abbyssoul/libapsio/blob/master/docs/ordered-requests.md), and says with `-v` what it
 got. With that promise it sends requests together, and `fsync` and changes of attributes right behind the writes.
 
 Without it, 9P allows the server any order. Then the client sends the requests of an operation one by one, and waits for

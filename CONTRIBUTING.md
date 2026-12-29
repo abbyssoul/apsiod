@@ -49,7 +49,7 @@ KERNEL=/path/to/vmlinuz TIMEOUT=600 \
   ../9p-serial/tests/vm/run.sh | grep RESULT
 ```
 
-To include the [experimental client](experiments/fuse/README.md), add `FUSE9P=/path/to/fuse9p` and, for example,
+To include the [client](client/README.md), add `FUSE9P=/path/to/mount.9pfuse` and, for example,
 `SYSTEMS='nfs-mtls fuse fuse-sync 9p'` to the `export`. `compare.sh` has the list of systems.
 
 The tests whose names begin with `again` repeat work after a pause of 35 seconds (`--pause`), which shows what a client
@@ -60,7 +60,7 @@ remembers. They only run if they are named: `OPTIONS='--only again_list,again_re
 rehearse it, which takes a minute and a half:
 
 ```shell
-KERNEL=/path/to/vmlinuz COMMAND="export FUSE9P=/path/to/fuse9p; \
+KERNEL=/path/to/vmlinuz COMMAND="export FUSE9P=/path/to/mount.9pfuse; \
   exec bash $PWD/test/speed/rehearse.sh $PWD/build/Release/bin/apsiod" ../9p-serial/tests/vm/run.sh
 ```
 

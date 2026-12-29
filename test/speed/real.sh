@@ -316,7 +316,7 @@ measure() {
 
 	nfs="mount -i -t nfs4 -o vers=4.2,proto=tcp,port=$nfs_port,addr=$SERVER,clientaddr=$client"
 	tls="cert=$CERTIFICATES/client.crt,key=$CERTIFICATES/client.key,ca=$CERTIFICATES/ca.crt"
-	fuse="${FUSE9P:-fuse9p} --allow-other --${tls//,/ --} $SERVER:/files $mnt"
+	fuse="${FUSE9P:-mount.9pfuse} --allow-other --${tls//,/ --} $SERVER:/files $mnt"
 	declare -A how=(
 		[nfs]="$nfs $SERVER:/ $mnt"
 		[nfs-mtls]="$nfs,xprtsec=mtls $SERVER:/ $mnt"

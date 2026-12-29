@@ -27,8 +27,12 @@ class ApsiodConan(ConanFile):
 
     package_type = "application"
     settings = "os", "arch", "compiler", "build_type"
+    # The clients need the sources of 9p-serial, see ci/fetch-mount-helper.sh. Not for "conan create"
+    options = {"with_client": [True, False]}
+    default_options = {"with_client": False}
     exports_sources = (
-        "CMakeLists.txt", "LICENSE", "cmake/*", "docs/*.conf", "man/*", "src/*", "systemd/*", "test/*",
+        "CMakeLists.txt", "LICENSE", "client/*", "cmake/*", "docs/*.conf", "docs/setup.md", "man/*", "packaging/*",
+        "src/*", "systemd/*", "test/*",
     )
 
     @property
@@ -72,6 +76,9 @@ class ApsiodConan(ConanFile):
         self.requires("libclime/[>=0.6 <1, include_prerelease]")
         self.requires("libkvic/[>=0.1 <1, include_prerelease]")
         self.requires("spdlog/[>=1.15 <2]")
+        if self.options.with_client:
+            self.requires("libfuse/3.18.2")
+            self.requires("openssl/[>=3.0 <4]")
 
     def validate(self):
         if self.settings.os != "Linux":
@@ -90,10 +97,14 @@ class ApsiodConan(ConanFile):
 
     def generate(self):
         tc = CMakeToolchain(self)
+        # It would install into "bin" what belongs into "sbin", where mount(8) looks for its helpers
+        tc.blocks.remove("output_dirs")
         tc.cache_variables["APSIOD_VERSION"] = str(self.version)
         tc.variables["APSIOD_VERSION"] = str(self.version)
         tc.cache_variables["APSIOD_BUILD_TESTS"] = self._with_tests
         tc.variables["APSIOD_BUILD_TESTS"] = self._with_tests
+        tc.cache_variables["APSIOD_BUILD_CLIENT"] = bool(self.options.with_client)
+        tc.variables["APSIOD_BUILD_CLIENT"] = bool(self.options.with_client)
         tc.generate()
 
         CMakeDeps(self).generate()

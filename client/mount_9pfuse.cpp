@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 /**
- * An experiment, not a product: a 9P2000.L client that does not wait.
+ * mount.9pfuse: a 9P2000.L client that does not wait.
  *
  * It mounts by FUSE. Everything the kernel asks for is sent as one batch of requests, which takes one round trip, and
  * the answer goes back when the last response has arrived. Nothing here blocks: one thread takes requests from the
@@ -28,6 +28,7 @@
 #include <openssl/err.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -57,11 +58,13 @@
 
 extern "C" {
 #include "net.h"
+#include "options.h"
 #include "tls.h"
 }
 
 namespace {
 
+constexpr char Program[] = "mount.9pfuse";
 constexpr uint32_t MessageSize = 1024 * 1024;
 constexpr uint32_t BlockSize = 512 * 1024;      ///< What one request reads ahead
 constexpr uint32_t WriteSize = 1020 * 1024;     ///< A whole number of pages that fits into a message
@@ -86,6 +89,7 @@ struct Options {
 	bool     knowNames{true};  ///< Say that a name does not exist if the whole directory is known
 	bool     openAhead{true};  ///< Open and read files while looking them up, where that was useful before
 	bool     serverChecks{true};  ///< Leave permissions to the server, instead of asking for attributes to check them
+	bool     verbose{false};
 	unsigned spin{1000};       ///< Microseconds to look for a response before sleeping, 0 to sleep at once
 } options;
 
@@ -467,6 +471,8 @@ std::vector<Request> together(R&&... requests) {
 	return result;
 }
 
+// "add" returns a reference, so without the move they would be copied
+// cppcheck-suppress-begin returnStdMoveLocal
 Request walk(uint32_t fid, uint32_t newFid) { return std::move(Request{Walk}.add(fid).add(newFid).add(uint16_t{0})); }
 Request walk(uint32_t fid, uint32_t newFid, std::string_view name) {
 	return std::move(Request{Walk}.add(fid).add(newFid).add(uint16_t{1}).add(name));
@@ -479,6 +485,7 @@ Request getAttrAndWatch(uint32_t fid) {
 Request read(uint32_t fid, uint64_t offset, uint32_t size) {
 	return std::move(Request{Read}.add(fid).add(offset).add(size));
 }
+// cppcheck-suppress-end returnStdMoveLocal
 
 // ---- Files ----------------------------------------------------------------------------------------------------------
 
@@ -578,7 +585,8 @@ Node* nodeOf(fuse_ino_t inode) { return inode == FUSE_ROOT_ID ? &root : reinterp
 /// Changes are counted, of others and own ones, so that an answer is not remembered if it can be older than a change.
 uint64_t changeCount{0};
 uint64_t allChanged{0};  ///< Count when any file may have changed
-std::unordered_map<uint64_t, uint64_t> changedAt;  ///< Count of the last change of each inode number, since 'allChanged'
+/// Count of the last change of each inode number, since 'allChanged'
+std::unordered_map<uint64_t, uint64_t> changedAt;
 
 Clock::time_point rememberedUntil{};  ///< Nothing is remembered for longer
 Clock::time_point heardAt{};          ///< All that the server knew then has arrived here
@@ -706,7 +714,9 @@ void takeNews(uint8_t kind, uint64_t inode, std::string const& name) {
 	} else if (kind == Name) {
 		node.listing.reset();
 		if (node.names) node.names->emplace(name);  // It can exist
-		if (auto const child = node.children.find(name); child != node.children.end()) child->second.until = {};
+		if (auto const child = node.children.find(name); child != node.children.end()) {
+			child->second.until = {};
+		}
 		if (auto* const file = lastChild(node, name)) changed(*file);  // Its number of links
 	}
 }
@@ -860,7 +870,9 @@ void aboutToChange(Node& directory, std::string const& name) {
 	changed(directory);
 	directory.listing.reset();
 	if (auto* const file = lastChild(directory, name)) changed(*file);
-	if (auto const child = directory.children.find(name); child != directory.children.end()) child->second.until = {};
+	if (auto const child = directory.children.find(name); child != directory.children.end()) {
+		child->second.until = {};
+	}
 }
 void learnNames(Node& directory, std::set<std::string, std::less<>> names, uint64_t since) {
 	auto until = Clock::now() + seconds(options.timeout);
@@ -1041,8 +1053,11 @@ void setattr(fuse_req_t request, fuse_ino_t inode, struct stat* wanted, int what
 			}
 		});
 	};
-	if (options.ordered) change();
-	else onceWritten(*node, change);
+	if (options.ordered) {
+		change();
+	} else {
+		onceWritten(*node, change);
+	}
 }
 
 // ---- Reading --------------------------------------------------------------------------------------------------------
@@ -1270,7 +1285,8 @@ void create(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode
 }
 
 /// The program goes on while the server writes, up to a limit. Errors are reported when it closes the file or syncs.
-void writeFile(fuse_req_t request, fuse_ino_t inode, char const* data, size_t size, off_t offset, fuse_file_info* info) {
+void writeFile(fuse_req_t request, fuse_ino_t inode, char const* data, size_t size, off_t offset,
+			   fuse_file_info* info) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
 	auto& file = *reinterpret_cast<OpenFile*>(info->fh);
@@ -1634,8 +1650,12 @@ bool attach(char const* user, char const* tree) {
 		options.batch = false;
 		if (negotiate("9P2000.L") != "9P2000.L") return false;
 	}
-	fprintf(stderr, "fuse9p: the server %s\n", options.ordered ? "keeps requests in order" : "promises no order: slower");
-	fprintf(stderr, "fuse9p: the server %s\n", options.news ? "tells what others change" : "does not tell what others change");
+	if (options.verbose) {
+		fprintf(stderr, "%s: the server %s\n", Program,
+				options.ordered ? "keeps requests in order" : "promises no order: slower");
+		fprintf(stderr, "%s: the server %s\n", Program,
+				options.news ? "tells what others change" : "does not tell what others change");
+	}
 	root.fid = server->newFid();
 	server->send(together(std::move(Request{Attach}.add(root.fid).add(NoFid).add(user).add(tree).add(NoFid))),
 			[&](Responses& responses) { isAccepted = !responses[0].error(); });
@@ -1668,65 +1688,168 @@ int serve() {
 }
 
 int fail(char const* what) {
-	fprintf(stderr, "fuse9p: %s\n", what);
+	fprintf(stderr, "%s: %s\n", Program, what);
 	return 1;
+}
+
+constexpr char Help[] =
+	"Usage: mount.9pfuse <host>:<path> <mountpoint> -o cert=<file>,key=<file>[,...] [flags]\n"
+	"\n"
+	"Mount a 9P file system over TLS 1.3 with FUSE, as a normal user.\n"
+	"Also used by 'mount -t 9pfuse <host>:<path> <mountpoint> -o ...'.\n"
+	"Unmount it with: fusermount3 -u <mountpoint>\n"
+	"\n"
+	"Options, with -o or as long flags. See mount.9pfuse(8) for more of them:\n"
+	"  cert=<file>        your certificate, followed by its issuers if any (PEM)\n"
+	"  key=<file>         its private key, without a passphrase (PEM)\n"
+	"  ca=<file>          authorities that may issue the server's certificate\n"
+	"                     (default: those that the system trusts)\n"
+	"  servername=<name>  name in the server's certificate, if it is not <host>\n"
+	"  port=<number>      default 5640\n"
+	"  uname=<user>       user on the server (default: the one in the certificate)\n"
+	"  allow_other        let everyone on this computer use the mount\n"
+	"  sync-on-close      have the server put a file on its disk when it is closed\n"
+	"Others are ro, nodev, nosuid, noexec and noatime. Defaults: nodev,nosuid\n"
+	"\n"
+	"Flags:\n"
+	"  -r, --read-only    same as -o ro\n"
+	"  -f, --dry-run      connect and check everything, but do not mount\n"
+	"  -v, --verbose      say what the server can do\n"
+	"      --foreground   do not go to the background\n"
+	"      --help, --version\n";
+
+struct Settings {
+	tls_settings tls{};
+	char const* user{nullptr};
+	char const* port{"5640"};
+	bool allowOther{false};
+	bool foreground{false};
+	bool debug{false};
+};
+
+constexpr helper_option KnownOptions[] = {
+	{"cert", 1}, {"key", 1}, {"ca", 1}, {"servername", 1}, {"port", 1}, {"uname", 1},
+	{"allow_other", 0}, {"allow-other", 0}, {"foreground", 0}, {"debug", 0}, {"sync-on-close", 0},
+	{"no-batch", 0}, {"no-prefetch", 0}, {"no-write-behind", 0}, {"no-known-names", 0}, {"no-open-ahead", 0},
+	{"no-server-checks", 0}, {"no-ordered", 0}, {"no-news", 0},
+	{"spin", 1}, {"window", 1}, {"timeout", 1}, {"remember", 1}, {"silence", 1}, {"kernel-time", 1},
+	{nullptr, 0}
+};
+
+int setPort(Settings& settings, char const* value, error* e) {
+	unsigned long port = 0;  // NOLINT(runtime/int): the type of parse_number
+	if (parse_number(value, 1, 65535, &port) != 0) return fail(e, "invalid port: %s", value);
+	settings.port = value;
+	return 0;
+}
+
+int setNumber(unsigned& dest, char const* name, char const* value, unsigned long max,  // NOLINT(runtime/int)
+			  error* e) {
+	unsigned long number = 0;  // NOLINT(runtime/int): the type of parse_number
+	if (parse_number(value, 0, max, &number) != 0) return fail(e, "invalid %s: %s", name, value);
+	dest = static_cast<unsigned>(number);
+	return 0;
+}
+
+int setSeconds(double& dest, std::string_view name, char const* value, error* e) {
+	char* end = nullptr;
+	double const seconds = strtod(value, &end);
+	// The comparison is false for what is no number
+	if (end == value || *end != '\0' || !(seconds >= 0 && seconds <= 86400) || (name == "silence" && seconds <= 0)) {
+		return fail(e, "invalid %s: %s", std::string{name}.c_str(), value);
+	}
+	dest = seconds;
+	return 0;
+}
+
+int setOption(void* context, char const* text, char const* value, error* e) {
+	auto& settings = *static_cast<Settings*>(context);
+	std::string_view const name = text;
+	if (name == "cert") settings.tls.certificate = value;
+	else if (name == "key") settings.tls.key = value;
+	else if (name == "ca") settings.tls.authorities = value;
+	else if (name == "servername") settings.tls.server_name = value;
+	else if (name == "uname") settings.user = value;
+	else if (name == "allow_other" || name == "allow-other") settings.allowOther = true;
+	else if (name == "foreground") settings.foreground = true;
+	else if (name == "debug") settings.debug = true;
+	else if (name == "sync-on-close") options.syncOnClose = true;
+	else if (name == "no-batch") options.batch = false;
+	else if (name == "no-prefetch") options.prefetch = false;
+	else if (name == "no-write-behind") options.writeBehind = false;
+	else if (name == "no-known-names") options.knowNames = false;
+	else if (name == "no-open-ahead") options.openAhead = false;
+	else if (name == "no-server-checks") options.serverChecks = false;
+	else if (name == "no-ordered") options.ordered = false;
+	else if (name == "no-news") options.news = false;
+	else if (name == "spin") return setNumber(options.spin, text, value, 1'000'000, e);
+	else if (name == "window") return setNumber(options.window, text, value, 64, e);
+	else if (name == "timeout") return setSeconds(options.timeout, name, value, e);
+	else if (name == "remember") return setSeconds(options.remember, name, value, e);
+	else if (name == "silence") return setSeconds(options.silence, name, value, e);
+	else if (name == "kernel-time") return setSeconds(options.kernelTime, name, value, e);
+	else if (name == "port") return setPort(settings, value, e);
+	return 0;
+}
+
+/// What libfuse has to know. It takes a comma or a backslash within a value only after a backslash.
+std::string mountOptions(mount_config const& config, Settings const& settings) {
+	std::string result = "subtype=9pfuse,max_read=1048576,fsname=";
+	for (char const* c = config.source; *c; ++c) {
+		if (*c == ',' || *c == '\\') result += '\\';
+		result += *c;
+	}
+	char flags[256];
+	ms_flags_string(config.ms_flags, flags, sizeof(flags));
+	if (config.ms_flags) result.append(",").append(flags);
+	if (settings.allowOther) result += ",allow_other";
+	if (settings.debug) result += ",debug";
+	if (!options.serverChecks) result += ",default_permissions";
+	return result;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-	tls_settings tls{};
-	char const* user = nullptr;
-	char const* port = "5640";
-	std::string fuseOptions = "fsname=fuse9p,max_read=1048576";
-	std::vector<char const*> places;
-	for (int i = 1; i < argc; ++i) {
-		std::string_view const all = argv[i];
-		auto const equals = all.find('=');
-		auto const name = all.substr(0, equals);
-		char const* const value = equals == all.npos ? "" : argv[i] + equals + 1;
-		if (name == "--cert") tls.certificate = value;
-		else if (name == "--key") tls.key = value;
-		else if (name == "--ca") tls.authorities = value;
-		else if (name == "--user") user = value;
-		else if (name == "--port") port = value;
-		else if (name == "--allow-other") fuseOptions += ",allow_other";
-		else if (name == "--no-batch") options.batch = false;
-		else if (name == "--no-prefetch") options.prefetch = false;
-		else if (name == "--no-write-behind") options.writeBehind = false;
-		else if (name == "--sync-on-close") options.syncOnClose = true;
-		else if (name == "--no-known-names") options.knowNames = false;
-		else if (name == "--no-open-ahead") options.openAhead = false;
-		else if (name == "--no-server-checks") options.serverChecks = false;
-		else if (name == "--no-ordered") options.ordered = false;
-		else if (name == "--spin") options.spin = static_cast<unsigned>(atoi(value));
-		else if (name == "--window") options.window = static_cast<unsigned>(atoi(value));
-		else if (name == "--debug") fuseOptions += ",debug";
-		else if (name == "--timeout") options.timeout = atof(value);
-		else if (name == "--no-news") options.news = false;
-		else if (name == "--remember") options.remember = atof(value);
-		else if (name == "--silence") options.silence = atof(value);
-		else if (name == "--kernel-time") options.kernelTime = atof(value);
-		else if (all.substr(0, 2) == "--") return fail("unknown option, see README.md");
-		else places.push_back(argv[i]);
-	}
-	if (!options.serverChecks) fuseOptions += ",default_permissions";
-	if (options.remember < 0 || options.silence <= 0 || options.kernelTime < 0) return fail("a time is not possible");
+	static mount_config config;  // It keeps the values of all options
+	Settings settings;
+	helper_spec spec{};
+	spec.name = Program;
+	spec.source_kind = "<host>:<path>";
+	spec.options = KnownOptions;
+	spec.ms_flags = MS_NODEV | MS_NOSUID;
+	spec.set = setOption;
 	error e{};
-	remote from{};
-	if (places.size() != 2 || !tls.certificate || !tls.key) {
-		return fail("usage: fuse9p --cert=FILE --key=FILE [--ca=FILE ...] host:/tree directory");
+	if (mount_config_parse(&config, &spec, &settings, argc, argv, &e) != 0) {
+		fprintf(stderr, "%s: %s\nTry '%s --help'.\n", Program, e.text, Program);
+		return 1;
 	}
-	if (remote_parse(places[0], &from, &e) != 0) return fail(e.text);
+	if (config.action == ACTION_HELP) {
+		fputs(Help, stdout);
+		return 0;
+	}
+	if (config.action == ACTION_VERSION) {
+		printf("%s %s\n", Program, APSIOD_VERSION);
+		return 0;
+	}
+	if (config.fsdata[0]) return fail((std::string{"unknown option: "} + config.fsdata).c_str());
+	if (config.mount_namespace) return fail("another mount namespace is not supported");
+	options.verbose = config.verbose;
+	auto& tls = settings.tls;
+	if (!tls.certificate || !tls.key) return fail("the options cert= and key= are needed");
+
+	remote from{};
+	if (remote_parse(config.source, &from, &e) != 0) return fail(e.text);
+	char const* user = settings.user;
 	char certified[256];
 	if (!user) {
 		if (tls_user_of(tls.certificate, certified, sizeof(certified), &e) != 0) return fail(e.text);
 		user = certified;
 	}
-	tls.server_name = from.host;
+	if (!tls.server_name) tls.server_name = from.host;
 
 	signal(SIGPIPE, SIG_IGN);
-	int const fd = net_connect(from.host, port, &e);
+	int const fd = net_connect(from.host, settings.port, &e);
 	if (fd < 0) return fail(e.text);
 	SSL* const ssl = tls_connect(fd, &tls, &e);
 	if (!ssl || net_ready(fd, &e) != 0) return fail(e.text);
@@ -1737,6 +1860,7 @@ int main(int argc, char** argv) {
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 	server = new Connection{ssl, fd};
 	if (!attach(user, from.path)) return fail("the server refuses the user or the tree");
+	if (config.fake) return 0;
 	nodes[root.attributes.st_ino] = &root;
 
 	fuse_lowlevel_ops operations{};
@@ -1762,12 +1886,13 @@ int main(int argc, char** argv) {
 	operations.readdirplus = readdirplus;
 	operations.releasedir = releasedir;
 
+	auto fuseOptions = mountOptions(config, settings);
 	char dash[] = "-o";
 	char* arguments[] = {argv[0], dash, fuseOptions.data(), nullptr};
 	fuse_args fuseArguments{3, arguments, 0};
 	session = fuse_session_new(&fuseArguments, &operations, sizeof(operations), nullptr);
-	if (!session || fuse_session_mount(session, places[1]) != 0) return fail("can not mount");
-	fuse_daemonize(getenv("FUSE9P_FOREGROUND") != nullptr);
+	if (!session || fuse_session_mount(session, config.target) != 0) return fail("can not mount");
+	fuse_daemonize(settings.foreground);
 	std::thread receiver{[] {
 		server->receive();
 		fuse_session_exit(session);

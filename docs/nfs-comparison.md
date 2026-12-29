@@ -84,7 +84,7 @@ Requests for each operation in a directory of the mount, counted in the kernel:
 
 ## A client that does not wait
 
-[`experiments/fuse`](../experiments/fuse/README.md) is a trial of a client that sends requests together instead of
+[`mount.9pfuse`](../client/README.md), called `fuse9p` here, is a client that sends requests together instead of
 waiting for each, and remembers attributes for 3 seconds. It speaks the same 9P2000.L to the same server. Medians of three
 rounds, all encrypted. These were measured together on another day than the tables above, so compare within a table only.
 
@@ -298,7 +298,7 @@ processor (28 threads, Linux 7.3), B an older one (8 threads, Linux 7.0). Median
 
 ## Work that is repeated
 
-The server can tell the [experimental client](../experiments/fuse/README.md#news-about-changes) what others change, so it
+The server can tell the [client](../client/README.md#news-about-changes) what others change, so it
 remembers for a minute instead of 3 seconds. This is work done again after 35 seconds, in the virtual machine, in
 microseconds for each file or name. NFS uses mTLS.
 

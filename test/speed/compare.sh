@@ -19,7 +19,7 @@
 #
 #   COMMAND="exec bash $PWD/test/speed/compare.sh $PWD/build/Release/bin/apsiod" ../9p-serial/tests/vm/run.sh
 #
-# NETWORKS, SYSTEMS, ROUNDS, OPTIONS (of speed.py) and FUSE9P (the client in experiments/fuse) are taken from the
+# NETWORKS, SYSTEMS, ROUNDS, OPTIONS (of speed.py) and FUSE9P (mount.9pfuse, see client) are taken from the
 # environment of COMMAND.
 set -u
 
@@ -111,7 +111,7 @@ sleep 12  # files can not be opened during the grace period
 nfs="mount -i -t nfs4 -o vers=4.2,proto=tcp,port=2049,addr=$server,clientaddr=$client"
 nineps="${MOUNT_9PS:-mount.9ps} $server:/files /mnt/test \
 	-o cert=$work/alice.crt,key=$work/alice.key,ca=$work/ca.crt,access=any"
-fuse="${FUSE9P:-fuse9p} --allow-other --cert=$work/alice.crt --key=$work/alice.key --ca=$work/ca.crt $server:/files /mnt/test"
+fuse="${FUSE9P:-mount.9pfuse} --allow-other --cert=$work/alice.crt --key=$work/alice.key --ca=$work/ca.crt $server:/files /mnt/test"
 how_to_mount() {
 	case $1 in
 	nfs) echo "$nfs $server:/ /mnt/test" ;;
@@ -119,7 +119,7 @@ how_to_mount() {
 	9p) echo "$nineps" ;;
 	9p-ktls) echo "$nineps,ktls" ;;
 	9p-loose) echo "$nineps,cache=loose" ;;
-	fuse) echo "$fuse" ;;  # The experiment in experiments/fuse, and without some of its ideas
+	fuse) echo "$fuse" ;;  # mount.9pfuse, and without some of its ideas
 	fuse-1) echo "$fuse --no-known-names --no-open-ahead --no-server-checks" ;;
 	fuse-unordered) echo "$fuse --no-ordered" ;;
 	fuse-no-news) echo "$fuse --no-news" ;;

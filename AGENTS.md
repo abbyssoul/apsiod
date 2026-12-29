@@ -45,5 +45,10 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
   notice that the pinned one lacks it.
 - Dependencies that are not released yet must be exported to the Conan cache first: `bash ci/export-deps.sh`
   (or `DEPS_SOURCE=.. bash ci/export-deps.sh` to use sibling checkouts). Export again after changing a sibling.
+- `client/` holds the clients for Linux: `mount.9pfuse` (FUSE) and `mount.9ps` (for the kernel's 9P driver, from 9p-serial at
+  the commit in `ci/fetch-mount-helper.sh`). They are GPL, the daemon is not: never link code of `client/` into it.
+- Packages are built in Ubuntu 22.04, so that they need no newer glibc, see `docs/releasing.md`. After changes to
+  `packaging/`, `systemd/` or install rules, run `packaging/test-install.sh`, one at a time: systemd in several containers
+  runs out of the user's inotify instances. An update must never restart a service: that ends the mounts of all clients.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test`, `make test-integration` and `make codecheck`.

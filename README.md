@@ -8,7 +8,8 @@
 [license-link]: https://opensource.org/licenses/Apache-2.0
 
 A server daemon that shares files over the network with the [9P](http://9p.io/sys/man/5/intro) protocol, encrypted by
-TLS. Linux mounts them with [`mount.9ps`](https://github.com/abbyssoul/9p-serial).
+TLS. Linux mounts them with [`mount.9pfuse`](client/README.md), as any user, or
+[`mount.9ps`](https://github.com/abbyssoul/9p-serial), with the 9P client of the kernel.
 
 > **Experimental.** It works, but it is new, and nobody else has reviewed its security yet.
 
@@ -25,7 +26,10 @@ It is a thin program around [libapsio](https://github.com/abbyssoul/libapsio), w
 
 ## Quickstart
 
-It runs on Linux. To build it you need Conan 2, CMake 3.20 or newer, and GCC or Clang with a C++23 standard library:
+It runs on Linux. [Releases](https://github.com/abbyssoul/apsiod/releases) have packages for Debian and Ubuntu, and an archive for others:
+see [how to install](docs/install.md).
+
+To build it you need Conan 2, CMake 3.20 or newer, and GCC or Clang with a C++23 standard library:
 
 ```shell
 bash ci/export-deps.sh  # Libraries that are not released yet
@@ -53,8 +57,8 @@ sudo systemctl enable --now apsiod@alice
 [docs/setup.md](docs/setup.md) shows all steps, with the certificates, several users, and the mount on a client. The manual pages
 `apsiod(8)` and `apsiod.conf(5)` have the details.
 
-OpenSSL becomes part of the program when Conan builds it so. Then an update of the system's OpenSSL does not reach
-apsiod: watch for OpenSSL's security releases, and build and install it again after one.
+OpenSSL is a part of the program. So an update of the system's OpenSSL does not reach apsiod: watch for new releases, or
+build and install it again after a security release of OpenSSL.
 
 ## Limits
 

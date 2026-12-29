@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	# The account of the gateway, and the place for settings and keys
+	systemd-sysusers apsiod.conf
+	[ -d /etc/apsiod ] || install -d -m 755 /etc/apsiod
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || true
+		# A restart ends all mounts of clients, so whoever runs the server chooses when
+		if [ -n "$2" ] && systemctl --quiet is-active 'apsiod@*.service' 'apsiod-gateway.service' \
+				'apsiod-user@*.service'; then
+			echo "apsiod: running services still have the old version. Restart them when their clients can mount again:"
+			echo "  systemctl restart 'apsiod@*' 'apsiod-user@*.service' apsiod-gateway"
+		fi
+	fi
+fi

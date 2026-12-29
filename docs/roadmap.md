@@ -8,7 +8,7 @@ Next, most important first:
 
 1. **Fewer round trips.** The goal is a server that is safer and faster than NFS. It is
    [not faster](nfs-comparison.md) with the kernel's 9P client, which asks more, and one thing at a time. An
-   [experimental client](../experiments/fuse/README.md) that does not wait is as fast as NFS or faster in most tests on
+   [client of its own](../client/README.md) that does not wait is as fast as NFS or faster in most tests on
    a 1 Gb/s network, also between [two real computers](nfs-comparison.md#two-real-computers). Next is news about
    changes on the server, see the
    [proposal](https://github.com/abbyssoul/libapsio/blob/master/docs/proposals/change-notifications.md).
