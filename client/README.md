@@ -23,6 +23,8 @@ It speaks 9P2000.L over TLS. It is fast only with a server that promises to keep
 - **It watches for an answer** before it sleeps, for up to 1 ms, when only one or two operations wait and the server is
   usually quicker than that. Waking a processor from its sleep takes 0.1 ms and more on a laptop. Asleep, the client
   needed another thread to be woken for each answer.
+- **It sends writes of the same place one after the other.** Servers may do writes at the same time, in any order, and
+  the older content could win.
 - **It guesses**: when looking up files was followed by opening them, it opens the next ones during the lookup.
 
 ## Build and run
@@ -87,6 +89,28 @@ waits at the server, which answers when others have changed a file that the clie
 The tests have two mounts and a program on the server change the same files at random, and compare after each step.
 `SEED` repeats a run, and `RANDOM_SECONDS` makes it longer.
 
+## A lost connection
+
+When the server restarts or the network fails, the client connects again, first after 0.1 seconds, then less and less
+often, up to every 10 seconds. Programs wait meanwhile, and then go on. The log of the system has a line for each.
+
+- **Files are found again** by their names, and must be the same ones, by the number of their inode. If someone else has
+  removed, renamed or replaced a file meanwhile, programs that have it open get `ESTALE`.
+- **What was not answered is sent again**, in the same order. Writes and changes of attributes can be done twice without
+  harm. Before the client repeats a removal or a rename, it looks whether that was done already, so nothing that
+  somebody has created under the name since is removed.
+- **`fsync` tells of data in danger.** A server whose computer has crashed may have lost what it had confirmed, but had
+  not on its disk. So after a new connection, `fsync` fails once with `EIO` for a file that was written in the last
+  60 seconds before, and not synced. It does so after a mere failure of the network too, as the client can not tell
+  the two apart. Programs that never call `fsync` do not learn of it.
+- **After 300 seconds**, or `reconnect=S`, programs get `EIO`. The client goes on trying, and all is well again when the
+  server is back. With `reconnect=0` the mount ends when the connection is lost.
+- **Programs that wait can be ended**, by `Ctrl+C` too. A signal that a program handles itself has to wait.
+
+Known limits: `mkdir`, `symlink`, and creating a file that must not exist yet can report `EEXIST` although it was this
+client that made it, if the connection was lost before the answer came. And a write that the server had begun when the
+connection broke can still reach the file after a newer one that was sent by the new connection.
+
 ## What is missing
 
-Connecting again after a lost connection, locks, symbolic links, extended attributes, and any review of its security.
+Locks, hard links, extended attributes, `statfs`, and any review of its security.

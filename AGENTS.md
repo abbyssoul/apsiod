@@ -50,5 +50,8 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
 - Packages are built in Ubuntu 22.04, so that they need no newer glibc, see `docs/releasing.md`. After changes to
   `packaging/`, `systemd/` or install rules, run `packaging/test-install.sh`, one at a time: systemd in several containers
   runs out of the user's inotify instances. An update must never restart a service: that ends the mounts of all clients.
+- `mount.9pfuse` must never send writes that overlap at the same time: the server's threads do them in any order, and older
+  content won. libfuse leaves `O_TRUNC` to the client. After changes to how it connects again, run its tests with
+  AddressSanitizer and ThreadSanitizer too: answers arrive for files and programs that are gone.
 - Follow [CONTRIBUTING.md](CONTRIBUTING.md) for tests and checks: register new test files in `test/CMakeLists.txt`
   and run `make test`, `make test-integration` and `make codecheck`.

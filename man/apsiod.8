@@ -164,7 +164,11 @@ in the service does it.
 Users behind a gateway do not see the locks of each other, as each has a daemon
 of their own.
 .SS Lost connections
-Clients have to mount again after the daemon has stopped.
+.BR mount.9pfuse (8)
+connects again after the daemon was started again.
+With
+.BR mount.9ps (8),
+the files have to be mounted again.
 .SH SEE ALSO
 .BR apsiod.conf (5),
 .BR mount.9ps (8),

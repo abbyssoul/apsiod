@@ -66,7 +66,8 @@ build and install it again after a security release of OpenSSL.
 - Users have certificates or keys. There are no passwords.
 - With the Linux kernel's 9P client, it is slower than NFS for many small files, see the
   [comparison](docs/nfs-comparison.md).
-- Clients do not reconnect: they mount again after a restart of the server.
+- With the Linux kernel's 9P client, files have to be mounted again after a restart of the server. `mount.9pfuse`
+  [connects again](client/README.md#a-lost-connection).
 
 ## Contributing
 

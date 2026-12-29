@@ -17,10 +17,14 @@
   APSIOD=.../bin/apsiod FUSE9P=.../bin/mount.9pfuse [OPTIONS="--no-batch --window=0"] python3 test_client.py
 """
 
+import errno
 import os
 import random
 import re
+import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -271,6 +275,60 @@ class Fuse9pTest(test_apsiod.DaemonTestCase):
         time.sleep(REMEMBERED)
         self.assertEqual(b"by somebody else", get(self.here("d/late")))
 
+    def test_overwriting_empties(self):
+        put(self.here("f"), b"a long content")
+        put(self.here("f"), b"short")
+        self.assertEqual(b"short", get(self.there("f")))
+        put(self.there("f"), b"longer, by somebody else")
+        put(self.here("f"), b"short")
+        self.assertEqual((b"short", b"short"), (get(self.there("f")), get(self.here("f"))))
+        with open(self.here("f"), "w", encoding="ascii"):
+            pass
+        self.assertEqual((0, 0), (os.stat(self.there("f")).st_size, os.stat(self.here("f")).st_size))
+
+    def test_last_write_wins(self):
+        """The server works on several writes at once, and promises no order for those of the same place."""
+        with open(self.here("f"), "wb", buffering=0) as file:
+            for size in (1, 5000, 200_000):
+                for turn in range(150):
+                    for index in range(10):
+                        os.pwrite(file.fileno(), bytes([index + turn % 20 * 10]) * (size + index % 3), index % 2)
+                    os.fsync(file.fileno())
+                    self.assertEqual(bytes([9 + turn % 20 * 10]) * size, get(self.there("f"))[1:size + 1], (size, turn))
+
+    def test_symbolic_links(self):
+        os.mkdir(self.here("d"))
+        put(self.here("d/file"), b"1")
+        os.symlink("d/file", self.here("link"))
+        os.symlink("d", self.here("directory"))
+        os.symlink("none/" + "x" * 3000, self.here("dangling"))
+        for where in (self.here, self.there):
+            self.assertEqual("d/file", os.readlink(where("link")))
+            self.assertEqual("none/" + "x" * 3000, os.readlink(where("dangling")))
+        self.assertEqual(b"1", get(self.here("link")))
+        self.assertEqual(["file"], os.listdir(self.here("directory")))
+        self.assertTrue(stat.S_ISLNK(os.lstat(self.here("link")).st_mode))
+        self.assertFalse(os.path.exists(self.here("dangling")))
+        with self.assertRaises(FileExistsError):
+            os.symlink("other", self.here("link"))
+
+        put(self.here("link"), b"through it")
+        self.assertEqual(b"through it", get(self.there("d/file")))
+        os.rename(self.here("link"), self.here("d/link"))
+        self.assertFalse(os.path.exists(self.here("d/link")), "it means d/d/file now")
+        os.unlink(self.here("directory"))
+        self.assertTrue(os.path.isdir(self.here("d")))
+
+        os.unlink(self.there("d/link"))  # By somebody else
+        os.symlink("file", self.there("d/link"))
+        time.sleep(REMEMBERED)
+        self.assertEqual("file", os.readlink(self.here("d/link")))
+        self.assertEqual({"file": False, "link": True},
+                         {entry.name: entry.is_symlink() for entry in os.scandir(self.here("d"))})
+        copied = self.path("copied")
+        shutil.copytree(self.mount, copied, symlinks=True)
+        self.assertEqual("file", os.readlink(os.path.join(copied, "d/link")))
+
     def test_files_changed_by_others(self):
         for size in (1, 200_000):  # Less and more than is read while a file is looked up
             for value in (1, 2):
@@ -519,6 +577,387 @@ class NewsTest(Fuse9pTest):
             expected = state(self.home)
             for place in mounts:
                 self.assertEqual(expected, state(place), f"SEED={seed}")
+
+
+class Relay:
+    """Passes connections on to a port of this computer. It can lose the answers of the server, and cut the connection:
+    then the server has done what the client does not know about."""
+
+    def __init__(self, port):
+        self.to = port
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.loses = threading.Event()
+        self.passes = 0  # Answers that still arrive while 'loses' is set
+        self.refuses = threading.Event()
+        self.pairs = []
+        self.count = 0
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client = self.listener.accept()[0]
+            except OSError:
+                return
+            if self.refuses.is_set():
+                client.close()
+                continue
+            try:
+                server = socket.create_connection(("127.0.0.1", self.to))
+            except OSError:
+                client.close()
+                continue
+            self.count += 1
+            self.loses.clear()
+            self.pairs.append((client, server))
+            threading.Thread(target=self.serve, args=(client, server), daemon=True).start()
+
+    def serve(self, client, server):
+        with client, server:
+            answers = threading.Thread(target=self.pass_on, args=(server, client, True), daemon=True)
+            answers.start()
+            self.pass_on(client, server, False)
+            answers.join()
+
+    def pass_on(self, source, target, is_answer):
+        try:
+            while data := source.recv(1 << 18):
+                if is_answer and self.loses.is_set():
+                    if self.passes == 0:
+                        continue
+                    self.passes -= 1
+                target.sendall(data)
+        except OSError:
+            pass
+        self.end(source, target)
+
+    @staticmethod
+    def end(*sockets):
+        for each in sockets:
+            try:
+                each.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The other thread was faster
+
+    def cut(self):
+        for pair in self.pairs:
+            self.end(*pair)
+        self.pairs = []
+
+    def close(self):
+        self.end(self.listener)
+        self.listener.close()
+        self.cut()
+
+
+@unittest.skipIf(any(option.startswith("--reconnect") for option in OPTIONS), "it needs the default")
+class ConnectionTest(test_apsiod.DaemonTestCase):
+    """The connection ends, and the client makes a new one."""
+
+    mount_from = Fuse9pTest.mount_from
+    here = Fuse9pTest.here
+    there = Fuse9pTest.there
+
+    def setUp(self):
+        super().setUp()
+        self.starts = 0
+        self.daemon = self.start(self.tls_settings())
+
+    def restart(self):
+        self.starts += 1
+        settings = self.tls_settings()
+        settings["listen"] = f"tls:127.0.0.1:{self.port}"
+        self.daemon = self.start(settings, name=f"again{self.starts}.conf")
+
+    def relay(self, *options):
+        relay = Relay(self.port)
+        self.addCleanup(relay.close)
+        self.mount_from(relay.port, options=options)
+        return relay
+
+    def program(self, script, *arguments):
+        """A program that uses the mount, as this one could not be ended if the mount hangs."""
+        program = subprocess.Popen([sys.executable, "-c", "import os, sys, time\n" + script, *arguments],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE, text=True)
+        for cleanup in (program.stdout.close, program.stdin.close, program.wait, program.kill):
+            self.addCleanup(cleanup)
+        return program
+
+    def test_server_starts_again(self):
+        self.mount_from(self.port)
+        os.makedirs(self.here("a/b/c"))
+        put(self.here("a/b/c/file"), b"old" * 1000)
+        put(self.here("a/b/large"), os.urandom(3_000_000))
+        with open(self.here("a/b/c/file"), "r+b", buffering=0) as file, open(self.here("a/b/large"), "rb") as large:
+            begin = large.read(1000)
+            self.kill(self.daemon)
+            reader = self.program("print(open(sys.argv[1]).read(3), os.listdir(sys.argv[2]))",
+                                  self.here("a/b/c/file"), self.here("a/b"))
+            time.sleep(1)
+            self.assertIsNone(reader.poll(), "it has to wait")
+            self.restart()
+            self.assertEqual("old ['c', 'large']\n", reader.communicate(timeout=20)[0].replace("['large', 'c']",
+                                                                                               "['c', 'large']"))
+            file.seek(3)
+            file.write(b"new")
+            file.seek(0)
+            self.assertEqual(b"oldnewold", file.read(9))
+            self.assertEqual(get(self.there("a/b/large")), begin + large.read())
+        self.assertEqual(b"oldnewold", get(self.there("a/b/c/file"))[:9])
+        os.rename(self.here("a/b/c"), self.here("a/d"))
+        self.assertEqual(3000, os.stat(self.here("a/d/file")).st_size)
+
+    def test_renamed_files_are_found_again(self):
+        relay = self.relay()
+        os.makedirs(self.here("a/b"))
+        with open(self.here("a/b/one"), "wb", buffering=0) as file:
+            file.write(b"1")
+            os.rename(self.here("a/b/one"), self.here("a/two"))
+            os.rename(self.here("a"), self.here("z"))
+            relay.cut()
+            file.write(b"2")
+        self.assertEqual(b"12", get(self.there("z/two")))
+        self.assertEqual(b"12", get(self.here("z/two")))
+
+    def test_changes_while_it_was_away(self):
+        relay = self.relay()
+        os.mkdir(self.here("d"))
+        for name in ("kept", "gone", "moved", "replaced"):
+            put(self.here(f"d/{name}"), name.encode())
+        files = {name: open(self.here(f"d/{name}"), "rb", buffering=0)  # pylint: disable=consider-using-with
+                 for name in ("kept", "gone", "replaced")}
+        for file in files.values():
+            self.addCleanup(file.close)
+        relay.refuses.set()
+        relay.cut()
+        in_other_process('cd "$1/d" && rm gone && mv moved to && echo new > tmp && mv tmp replaced', self.home)
+        relay.refuses.clear()
+        time.sleep(REMEMBERED)  # The kernel may use the old names for a moment
+        self.assertEqual(["kept", "replaced", "to"], sorted(os.listdir(self.here("d"))))
+        self.assertEqual(b"new\n", get(self.here("d/replaced")))
+        self.assertEqual(b"moved", get(self.here("d/to")))
+        self.assertFalse(os.path.exists(self.here("d/gone")))
+        self.assertEqual(b"kept", os.pread(files["kept"].fileno(), 10, 0))
+        # Reading directly, so that nothing comes from the memory of the kernel. There is no way to open these again
+        for name in ("gone", "replaced"):
+            os.posix_fadvise(files[name].fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            with self.assertRaises(OSError) as raised:
+                os.pread(files[name].fileno(), 10, 0)
+            self.assertEqual(errno.ESTALE, raised.exception.errno)
+
+    @unittest.skipUnless(HAS_NEWS, "the client asks more often, so other answers would be lost")
+    def test_nothing_is_removed_twice(self):
+        relay = self.relay("--kernel-time=5", "--timeout=5")  # So that nothing is sent but the request to remove
+        for lookups, script, remains in ((0, "os.unlink(sys.argv[1])", b"replaced"),
+                                         (1, "os.rename(sys.argv[1], sys.argv[2])", b"first")):
+            with self.subTest(script):
+                put(self.here("other"), b"replaced")
+                put(self.here("name"), b"first")
+                time.sleep(REMEMBERED)
+                program = self.program("""if True:
+                    os.stat(sys.argv[1])
+                    os.path.exists(sys.argv[2])
+                    print("ready", flush=True)
+                    input()
+                    """ + script + """
+                    print("done")""", self.here("name"), self.here("other"))
+                self.assertEqual("ready\n", program.stdout.readline())
+                relay.refuses.set()
+                relay.passes = lookups  # The kernel always asks what the target of a rename is
+                relay.loses.set()
+                program.stdin.write("\n")
+                program.stdin.flush()
+                time.sleep(1)
+                self.assertIsNone(program.poll())
+                self.assertFalse(os.path.exists(self.there("name")), "the server has done it")
+                put(self.there("name"), b"of somebody else")
+                relay.cut()
+                relay.refuses.clear()
+                self.assertEqual("done\n", program.communicate(timeout=20)[0])
+                self.assertEqual(b"of somebody else", get(self.there("name")))
+                self.assertEqual(remains, get(self.there("other")))
+
+    def test_removal_that_did_not_arrive(self):
+        relay = self.relay()
+        put(self.here("name"), b"1")
+        relay.refuses.set()
+        relay.cut()
+        program = self.program("os.rename(sys.argv[1], sys.argv[2]); print(os.stat(sys.argv[2]).st_size)",
+                               self.here("name"), self.here("other"))
+        time.sleep(0.5)
+        self.assertTrue(os.path.exists(self.there("name")))
+        relay.refuses.clear()
+        self.assertEqual("1\n", program.communicate(timeout=20)[0])
+        self.assertEqual(["hello", "other"], sorted(os.listdir(self.home)))
+
+    def test_writes_go_on(self):
+        """The connection is cut again and again while a program writes over the same places."""
+        relay = self.relay()
+        script = """if True:
+            import random
+            numbers = random.Random(int(sys.argv[3]))
+            with open(sys.argv[1], "w+b", buffering=0) as file, open(sys.argv[2], "w+b", buffering=0) as same:
+                end = time.monotonic() + 12
+                while time.monotonic() < end:
+                    offset, data = numbers.randrange(3 << 20), numbers.randbytes(numbers.randrange(1, 1 << 20))
+                    for each in (file, same):
+                        each.seek(offset)
+                        assert each.write(data) == len(data)
+                    if numbers.randrange(10) == 0:
+                        offset, size = numbers.randrange(3 << 20), numbers.randrange(1, 1 << 20)
+                        if os.pread(file.fileno(), size, offset) != os.pread(same.fileno(), size, offset):
+                            sys.exit("it read something else")
+                    if numbers.randrange(40) == 0:
+                        size = numbers.randrange(3 << 20)
+                        file.truncate(size), same.truncate(size)
+            print("done")
+            """
+        seed = os.environ.get("SEED", str(random.randrange(1 << 30)))
+        program = self.program(script, self.here("file"), self.path("same"), seed)
+        numbers = random.Random(seed)
+        while program.poll() is None:
+            time.sleep(numbers.random() / 2)
+            if numbers.randrange(2):  # The server has done what is on its way, but the client does not know
+                relay.loses.set()
+                time.sleep(numbers.random() / 20)
+            relay.cut()
+        self.assertEqual("done\n", program.communicate()[0], f"SEED={seed}")
+        self.assertGreater(relay.count, 10)
+        self.assertEqual(get(self.path("same")), get(self.there("file")), f"SEED={seed}")
+
+    def test_many_programs(self):
+        """They create, rename, read and remove files while the connection is cut again and again."""
+        relay = self.relay()
+        script = """if True:
+            os.mkdir(sys.argv[1])
+            os.chdir(sys.argv[1])
+            end, index = time.monotonic() + 10, 0
+            while time.monotonic() < end:
+                index += 1
+                content = str(index).encode() * 1000
+                with open("new", "wb") as file:
+                    file.write(content)
+                os.rename("new", f"f{index % 20}")
+                with open(f"f{index % 20}", "rb") as file:
+                    assert file.read() == content, index
+                if index % 7 == 0:
+                    os.unlink(f"f{index % 20}")
+                if index % 9 == 0:
+                    names = os.listdir(".")
+                    assert len(names) <= 21 and all(os.stat(name).st_size > 0 for name in names), names
+            print("done")
+            """
+        programs = [self.program(script, self.here(f"d{index}")) for index in range(6)]
+        for index in range(6):
+            while not os.path.exists(self.there(f"d{index}")):
+                time.sleep(0.01)
+        time.sleep(0.2)  # A cut while they make the directories would be another test
+        while any(program.poll() is None for program in programs):
+            relay.cut()
+            time.sleep(random.random() / 2)
+        self.assertEqual(["done\n"] * 6, [program.communicate()[0] for program in programs])
+        self.assertGreater(relay.count, 10)
+
+    def test_sync_tells_of_what_can_be_lost(self):
+        relay = self.relay()
+        with open(self.here("file"), "wb", buffering=0) as file, open(self.here("synced"), "wb", buffering=0) as synced:
+            file.write(b"1")
+            synced.write(b"1")
+            os.fsync(synced.fileno())
+            relay.cut()
+            with self.assertRaises(OSError) as raised:
+                os.fsync(file.fileno())
+            self.assertEqual(errno.EIO, raised.exception.errno)
+            file.write(b"2")
+            os.fsync(file.fileno())
+            synced.write(b"2")
+            os.fsync(synced.fileno())
+        self.assertEqual(b"12", get(self.there("file")))
+
+    def test_waiting_programs_can_be_ended(self):
+        relay = self.relay()
+        put(self.here("file"), b"1" * 100)
+        relay.refuses.set()
+        relay.cut()
+        scripts = ("os.stat(sys.argv[1])", "open(sys.argv[1]).read()", "os.unlink(sys.argv[1] + 'x')",
+                   "os.listdir(os.path.dirname(sys.argv[1]))",
+                   "file = open(sys.argv[1] + 'new', 'wb')")
+        programs = [self.program("print('go', flush=True)\n" + script, self.here("file")) for script in scripts]
+        # A signal that a program handles is no reason to fail
+        patient = self.program("""if True:
+            import signal
+            signal.signal(signal.SIGUSR1, lambda *_: None)
+            print('go', flush=True)
+            print(os.stat(sys.argv[1]).st_size)""", self.here("file"))
+        for program in (*programs, patient):
+            self.assertEqual("go\n", program.stdout.readline())
+        time.sleep(1)
+        patient.send_signal(signal.SIGUSR1)
+        for program in programs:
+            self.assertIsNone(program.poll())
+            program.terminate()
+        for program in programs:
+            self.assertEqual(-signal.SIGTERM, program.wait(5))
+        time.sleep(1)
+        self.assertIsNone(patient.poll())
+        relay.refuses.clear()
+        self.assertEqual("100\n", patient.communicate(timeout=20)[0])
+        self.assertEqual(b"1" * 100, get(self.here("file")))
+
+    def test_gives_up_and_comes_back(self):
+        relay = self.relay("--reconnect=2")
+        put(self.here("file"), b"1")
+        with open(self.here("late"), "wb", buffering=0) as late:
+            relay.refuses.set()
+            relay.cut()
+            program = self.program("open(sys.argv[1]).read()", self.here("file"))
+            self.assertIn("Input/output error", program.communicate(timeout=10)[0])
+            begin = time.monotonic()
+            with self.assertRaises(OSError):
+                os.stat(self.here("other"))
+            self.assertLess(time.monotonic() - begin, 1, "nobody waits any more")
+            with self.assertRaises(OSError):  # Either tells, but only the second one if writes do not wait
+                late.write(b"lost")
+                os.close(os.dup(late.fileno()))
+            relay.refuses.clear()
+            end = time.monotonic() + 30
+            while not os.path.exists(self.here("file")):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.1)
+            self.assertEqual(b"1", get(self.here("file")))
+            late.write(b"back")
+        self.assertEqual(b"back", get(self.there("late")).strip(b"\0"))
+
+    def test_another_tree_is_refused(self):
+        """Such as an empty directory, as the disk was not mounted when the server started."""
+        self.mount_from(self.port)
+        put(self.here("file"), b"1")
+        self.kill(self.daemon)
+        os.rename(self.home, self.path("disk"))
+        os.mkdir(self.home)
+        self.restart()
+        program = self.program("print(open(sys.argv[1]).read())", self.here("file"))
+        time.sleep(2)
+        self.assertIsNone(program.poll())
+        self.kill(self.daemon)
+        os.rmdir(self.home)
+        os.rename(self.path("disk"), self.home)
+        self.restart()
+        self.assertEqual("1\n", program.communicate(timeout=30)[0])
+
+    def test_many_known_files(self):
+        relay = self.relay()
+        for index in range(40):
+            os.mkdir(self.there(f"d{index}"))
+            for number in range(200):
+                put(self.there(f"d{index}/f{number}"), b"1")
+        count = subprocess.run(["find", self.mount, "-type", "f", "-size", "-2"], check=True, capture_output=True)
+        self.assertEqual(8001, len(count.stdout.splitlines()))
+        relay.cut()
+        begin = time.monotonic()
+        self.assertEqual(1, os.stat(self.here("d39/f199")).st_size)
+        self.assertLess(time.monotonic() - begin, 5)
 
 
 if __name__ == "__main__":

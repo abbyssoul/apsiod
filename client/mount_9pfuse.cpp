@@ -21,6 +21,8 @@
  * kernel, the other takes responses from the server. The first also takes responses if they are expected soon, as
  * waking another thread can take longer than the server and the network do: see watch().
  *
+ * If the connection ends, the thread that receives connects again. Requests wait meanwhile, see "Connecting again".
+ *
  * Each idea can be turned off by an option, to measure what it is worth. See README.md.
  */
 #define FUSE_USE_VERSION 317
@@ -32,12 +34,16 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <optional>
+#include <random>
 #include <set>
 #include <cerrno>
 #include <csignal>
@@ -45,7 +51,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -73,6 +81,9 @@ constexpr uint32_t NoFid = ~0U;
 constexpr uint64_t AllAttributes = 0x7ff;
 constexpr uint64_t WatchAttribute = uint64_t{1} << 63;  ///< Asks the server to tell when the file changes
 constexpr uint32_t NewsSize = 4 * 1024;         ///< Half of what libapsio sends at most
+constexpr std::chrono::seconds SetUpLimit{30};  ///< For the server to answer while connecting again
+/// Afterwards the system of the server has written changes to its disk by itself: Linux does that after 30 s
+constexpr std::chrono::seconds UnsafeTime{60};
 
 struct Options {
 	bool     batch{true};      ///< Send requests that depend on each other together
@@ -90,6 +101,7 @@ struct Options {
 	bool     openAhead{true};  ///< Open and read files while looking them up, where that was useful before
 	bool     serverChecks{true};  ///< Leave permissions to the server, instead of asking for attributes to check them
 	bool     verbose{false};
+	unsigned reconnect{300};   ///< Seconds that programs wait for a lost server, 0 to end the mount instead
 	unsigned spin{1000};       ///< Microseconds to look for a response before sleeping, 0 to sleep at once
 } options;
 
@@ -98,8 +110,9 @@ using Clock = std::chrono::steady_clock;
 // ---- Messages -------------------------------------------------------------------------------------------------------
 
 enum Type : uint8_t {
-	Statfs = 8, LOpen = 12, LCreate = 14, GetAttr = 24, SetAttr = 26, ReadDir = 40, FSync = 50, MkDir = 72,
-	RenameAt = 74, UnlinkAt = 76, Version = 100, Attach = 104, Walk = 110, Read = 116, Write = 118, Clunk = 120
+	Statfs = 8, LOpen = 12, LCreate = 14, Symlink = 16, ReadLink = 22, GetAttr = 24, SetAttr = 26, ReadDir = 40,
+	FSync = 50, MkDir = 72, RenameAt = 74, UnlinkAt = 76, Version = 100, Attach = 104, Walk = 110, Read = 116,
+	Write = 118, Clunk = 120
 };
 constexpr uint8_t LError = 7;
 
@@ -124,6 +137,8 @@ public:
 		_data.append(data, size);
 		return *this;
 	}
+
+	Type type() const { return static_cast<Type>(_data[4]); }
 
 	std::string const& finish(uint16_t tag) {
 		auto const size = static_cast<uint32_t>(_data.size());
@@ -188,6 +203,7 @@ public:
 		if (_type != LError) return 0;
 		_at = 0;
 		auto const code = static_cast<int>(get<uint32_t>());
+		if (code == EBADF) return ESTALE;  // A file that was not found again. The kernel looks for it by its name
 		return code > 0 && code < 4096 ? code : EIO;
 	}
 	template <typename T>
@@ -226,57 +242,171 @@ using Done = std::function<void(Responses&)>;
 /// All state below is protected by one lock, which is never held while waiting.
 std::recursive_mutex state;
 
+/// The supervisor has to look: the connection was lost, or a program was interrupted
+std::condition_variable_any trouble;
+
+/// For the one who mounted. After the start nobody reads what this program prints.
+void report(std::string const& what, int level = LOG_WARNING) {
+	syslog(level, "%s", what.c_str());
+	fprintf(stderr, "%s: %s\n", Program, what.c_str());
+}
+
+/// What a request is for
+enum class Purpose {
+	Normal,
+	News,     ///< It can take for ever, so nobody watches for the answer. Not repeated on a new connection
+	Recovery  ///< Prepares a new connection, before all others. Forgotten with it
+};
+
+/// Removes a name. Before that is repeated, somebody has to look whether the first request has done it already.
+struct Removal {
+	uint32_t    directory;  ///< fid
+	std::string name;
+	uint64_t    inode;      ///< What the name was, or 0 if that is not known
+};
+
+struct Sending {
+	Purpose     purpose{Purpose::Normal};
+	std::optional<Removal> removal{};
+};
+
 class Connection {
 public:
-	Connection(SSL* ssl, int fd) : _ssl{ssl}, _fd{fd} {
-		for (int tag = Tags; tag > 0; --tag) _freeTags.push_back(static_cast<uint16_t>(tag));
+	Connection() { giveTags(); }
+
+	/// Use a new connection. Only recovery is sent until resume() is done, if there was one before.
+	void use(SSL* ssl, int fd) {
+		std::scoped_lock lock{_receiving, state, _sslMutex};
+		_ssl = ssl;
+		_fd = fd;
+		_hasFailed = false;
 	}
 
-	/// Send requests, and call 'done' with all responses. It is called from the thread that receives.
-	void send(std::vector<Request> requests, Done done, bool isNews = false) {
+	/// Send requests, and call 'done' with all responses. It is called from the thread that receives, or at once if
+	/// the server is given up.
+	void send(std::vector<Request> requests, Done done, Sending sending = {}) {
 		auto batch = std::make_shared<Batch>();
 		batch->requests = std::move(requests);
 		batch->responses.resize(batch->requests.size());
+		batch->isAnswered.resize(batch->requests.size());
 		batch->done = std::move(done);
-		batch->sent = Clock::now();
-		batch->isNews = isNews;
+		batch->sending = std::move(sending);
 		std::lock_guard lock{state};
-		if (!isNews) ++_batches;
-		if (options.batch) {
-			if (batch->requests.size() == 1) {
-				write(prepare(batch, 0));  // No copy of what may be a large write
-				return;
-			}
-			std::string data;
-			for (size_t i = 0; i < batch->requests.size(); ++i) data += prepare(batch, i);
-			write(data);
-		} else {
-			write(prepare(batch, 0));
+		auto const purpose = batch->sending.purpose;
+		if (_isGivenUp && purpose != Purpose::Recovery) {
+			batch->done(batch->responses);
+			return;
 		}
+		batch->number = ++_lastNumber;
+		_unanswered.emplace(batch->number, batch);
+		if (purpose == Purpose::Normal) ++_batches;
+		if (_isParked && purpose != Purpose::Recovery) return;
+		transmit(batch);
 	}
 
 	/// Take responses until the connection ends.
 	void receive() {
 		while (receiveAll()) waitForData();
-		std::lock_guard lock{state};
-		_isLost = true;
-		while (!_waiting.empty()) {
-			auto [batch, index] = _waiting.begin()->second;
-			_waiting.erase(_waiting.begin());
-			complete(batch, index, Response{});
+	}
+
+	bool isParked() const { return _isParked; }
+	/// Whether the server has not said anything for so long
+	bool isSilent(Clock::duration time) const { return _isParked || Clock::now() > _heardAt.load() + time; }
+
+	/// The connection has ended. Requests are kept from now on.
+	void lose() {
+		std::vector<std::shared_ptr<Batch>> dropped;
+		{
+			std::scoped_lock lock{_receiving, state, _sslMutex};
+			if (!_isParked) _parkedAt = Clock::now();
+			_isParked = true;
+			_isConnected = false;
+			if (_ssl) SSL_free(std::exchange(_ssl, nullptr));
+			if (_fd >= 0) close(_fd.exchange(-1));
+			_unsent.clear();
+			_waiting.clear();
+			giveTags();
+			for (auto each = _unanswered.begin(); each != _unanswered.end();) {
+				auto const batch = each->second;
+				bool const isClunk = batch->isSent && batch->requests[0].type() == Clunk;
+				if (batch->sending.purpose == Purpose::Normal && !isClunk) {
+					++each;
+					continue;
+				}
+				each = _unanswered.erase(each);
+				if (batch->sending.purpose != Purpose::Recovery) dropped.push_back(batch);
+			}
 		}
+		std::lock_guard lock{state};
+		for (auto const& batch : dropped) fail(*batch);
+		trouble.notify_all();
+	}
+
+	/// Let programs know that the server is away, if it was for too long. It can still come back.
+	void giveUp() {
+		std::lock_guard lock{state};
+		if (!_isParked || _isConnected || _isGivenUp) return;
+		if (Clock::now() < _parkedAt + std::chrono::seconds{options.reconnect}) return;
+		_isGivenUp = true;
+		report("the server is still away: programs get errors until it is back", LOG_ERR);
+		failAll();
+	}
+	void failAll() {
+		std::lock_guard lock{state};
+		_isParked = _isGivenUp = true;
+		while (!_unanswered.empty()) {
+			auto const batch = _unanswered.begin()->second;
+			_unanswered.erase(_unanswered.begin());
+			fail(*batch);
+		}
+	}
+
+	uint64_t lastNumber() const { return _lastNumber; }
+	/// Whether all requests up to this number were answered. Those for news do not count.
+	bool isAnsweredUpTo(uint64_t number) const {
+		auto first = _unanswered.begin();
+		while (first != _unanswered.end() && first->second->sending.purpose == Purpose::News) ++first;
+		return first == _unanswered.end() || first->first > number;
+	}
+	/// To call after each answer
+	std::function<void()> whenAnswered{[] {}};
+
+	/// The server knows this client again: new requests wait until it knows all files.
+	void beginRecovery() {
+		std::lock_guard lock{state};
+		_isConnected = true;
+		_isGivenUp = false;
+	}
+	/// Send all that was not answered, in the same order, and then what comes.
+	void resume(uint64_t after = 0) {
+		std::lock_guard lock{state};
+		for (auto next = _unanswered.upper_bound(after); next != _unanswered.end();
+			 next = _unanswered.upper_bound(after)) {
+			auto const batch = next->second;
+			after = batch->number;
+			if (batch->sending.purpose == Purpose::Recovery) continue;
+			if (batch->isSent && batch->sending.removal) {
+				repeatRemoval(batch);
+				return;  // Others wait, as they can depend on it
+			}
+			transmit(batch);
+		}
+		_isParked = false;
 	}
 
 	/// Look for responses without sleeping, while few requests wait and the server is usually quick. Processors that
 	/// have nothing to do sleep, and take 0.1 ms and more to wake up. With a thread that receives, that is once more for
 	/// each request. Returns when 'other' has something to read, at the latest after options.spin.
 	void watch(int other) {
-		if (_batches == 0 || _batches > FewBatches || _usualTime > options.spin) return;
+		if (_isParked || _batches == 0 || _batches > FewBatches || _usualTime > options.spin) return;
 		auto const end = Clock::now() + std::chrono::microseconds{options.spin};
 		pollfd watched[] = {{_fd, POLLIN, 0}, {other, POLLIN, 0}};
-		while (_batches > 0 && Clock::now() < end) {
+		while (_batches > 0 && !_isParked && Clock::now() < end) {
 			if (poll(watched, 2, 0) <= 0) continue;
-			if (watched[0].revents && !receiveAll()) return;  // The receiver notices the end as well
+			if (watched[0].revents) {
+				std::unique_lock lock{_receiving, std::try_to_lock};  // The other thread can have it for long
+				if (lock && (_isParked || !receiveAll())) return;  // The receiver notices the end as well
+			}
 			if (watched[1].revents) return;
 		}
 	}
@@ -287,7 +417,7 @@ public:
 		while (!_hasFailed && hasData()) {
 			if (!receiveOne()) _hasFailed = true;
 		}
-		if (_hasFailed) shutdown(_fd, SHUT_RDWR);  // Wakes the other thread
+		if (_hasFailed && _fd >= 0) shutdown(_fd, SHUT_RDWR);  // Wakes the other thread
 		return !_hasFailed;
 	}
 
@@ -303,6 +433,7 @@ public:
 		if (!read(body.data(), body.size())) return false;
 
 		std::lock_guard lock{state};
+		_heardAt = Clock::now();
 		auto const found = _waiting.find(tag);
 		if (found == _waiting.end()) return false;
 		auto [batch, index] = found->second;
@@ -327,6 +458,12 @@ public:
 		send(std::move(request), [](Responses&) {});
 		_freeFids.push_back(fid);
 	}
+	/// Have the server forget a fid during recovery, but keep its number.
+	void drop(uint32_t fid) {
+		std::vector<Request> request;
+		request.push_back(std::move(Request{Clunk}.add(fid)));
+		send(std::move(request), [](Responses&) {}, {Purpose::Recovery});
+	}
 	/// A fid that no walk has given to a file
 	void forget(uint32_t fid) {
 		std::lock_guard lock{state};
@@ -337,13 +474,81 @@ private:
 	struct Batch {
 		std::vector<Request> requests;
 		Responses            responses;
+		std::vector<bool>    isAnswered;
 		size_t               received{0};
 		Done                 done;
 		Clock::time_point    sent;
-		bool                 isNews{false};  ///< It can take for ever, so nobody watches for the answer
+		Sending              sending;
+		uint64_t             number{0};
+		bool                 isSent{false};      ///< The server may have done it
 	};
 	static constexpr int    Tags = 60000;
 	static constexpr size_t FewBatches = 2;  ///< What one program waits for, and a file that it has closed before
+
+	void giveTags() {
+		_freeTags.clear();
+		for (int tag = Tags; tag > 0; --tag) _freeTags.push_back(static_cast<uint16_t>(tag));
+	}
+
+	/// Send a batch, or send it again.
+	void transmit(std::shared_ptr<Batch> const& batch) {
+		batch->sent = Clock::now();
+		batch->isSent = true;
+		batch->received = 0;
+		std::vector<size_t> wanted;
+		for (size_t i = 0; i < batch->requests.size(); ++i) {
+			auto const type = batch->requests[i].type();
+			// What has made something must not do it again: that would be an error
+			if (batch->isAnswered[i] && (type == MkDir || type == Symlink) && !batch->responses[i].error()) {
+				++batch->received;
+				continue;
+			}
+			batch->isAnswered[i] = false;
+			wanted.push_back(i);
+		}
+		if (wanted.size() == 1 || !options.batch) {
+			write(prepare(batch, wanted[0]));  // No copy of what may be a large write
+			return;
+		}
+		std::string data;
+		for (auto const i : wanted) data += prepare(batch, i);
+		write(data);
+	}
+
+	void fail(Batch& batch) {
+		if (batch.sending.purpose == Purpose::Normal) --_batches;
+		for (auto& response : batch.responses) response = {};
+		batch.done(batch.responses);
+	}
+
+	/// The first request may have removed the name, and somebody may have made a new file with the same one since.
+	void repeatRemoval(std::shared_ptr<Batch> const& batch) {
+		auto const& removal = *batch->sending.removal;
+		auto const fid = newFid();
+		std::vector<Request> look;
+		look.push_back(std::move(Request{Walk}.add(removal.directory).add(fid).add(uint16_t{1})
+				.add(std::string_view{removal.name})));
+		look.push_back(std::move(Request{GetAttr}.add(fid).add(AllAttributes)));
+		send(std::move(look), [=, this, inode = removal.inode](Responses& responses) {
+			int const error = responses[0].error();
+			bool isGone = error == ENOENT;
+			if (!error) {
+				if (!responses[1].error()) {
+					responses[1].bytes(8 + 1 + 4);  // What is valid, and the qid up to the number of the file
+					isGone = inode != 0 && responses[1].get<uint64_t>() != inode;
+				}
+				drop(fid);
+			}
+			forget(fid);
+			if (isGone) {
+				batch->received = batch->requests.size() - 1;
+				complete(batch, 0, Response{0, Buffer{}});
+			} else {
+				transmit(batch);
+			}
+			resume(batch->number);
+		}, {Purpose::Recovery});
+	}
 
 	std::string const& prepare(std::shared_ptr<Batch> const& batch, size_t index) {
 		auto const tag = _freeTags.front();
@@ -352,25 +557,27 @@ private:
 		return batch->requests[index].finish(tag);
 	}
 
-	void complete(std::shared_ptr<Batch> batch, size_t index, Response&& response) {
+	void complete(std::shared_ptr<Batch> const& batch, size_t index, Response&& response) {
 		batch->responses[index] = std::move(response);
+		batch->isAnswered[index] = true;
 		++batch->received;
 		if (!options.batch && batch->received < batch->requests.size()) {
 			if (batch->responses[index].error()) {  // As a client that waits would do: the rest makes no sense
 				batch->received = batch->requests.size();
 			} else {
-				if (_isLost) return complete(batch, index + 1, Response{});
 				write(prepare(batch, index + 1));
 				return;
 			}
 		}
 		if (batch->received < batch->requests.size()) return;
-		if (!batch->isNews) {
+		_unanswered.erase(batch->number);
+		if (batch->sending.purpose == Purpose::Normal) {
 			--_batches;
 			auto const time = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - batch->sent).count();
 			_usualTime = (_usualTime * 7 + std::min<int64_t>(time, 100'000)) / 8;
 		}
 		batch->done(batch->responses);
+		whenAnswered();
 	}
 
 	/// Whether a response has begun to arrive. Notices the end of the connection as well.
@@ -391,25 +598,28 @@ private:
 		std::lock_guard lock{_sslMutex};
 		waitLocked();
 	}
-	void waitLocked() {
+	bool waitLocked() {
 		pollfd waited[] = {
 			{_fd, static_cast<int16_t>(POLLIN | (_unsent.empty() ? 0 : POLLOUT)), 0},
 			{_hasUnsent, POLLIN, 0}
 		};
+		bool const isLimited = _isParked && !_isConnected;
 		_sslMutex.unlock();
-		poll(waited, 2, -1);
+		auto const limit = static_cast<int>(std::chrono::milliseconds{SetUpLimit}.count());
+		int const ready = poll(waited, 2, isLimited ? limit : -1);
 		_sslMutex.lock();
+		if (ready == 0) return false;
 		if (waited[1].revents) {
 			eventfd_t count;
 			eventfd_read(_hasUnsent, &count);
 		}
 		if (!_unsent.empty()) _unsent.erase(0, writeSome(_unsent.data(), _unsent.size()));
+		return true;
 	}
 	bool wait(int result) {
 		int const why = SSL_get_error(_ssl, result);
 		if (why != SSL_ERROR_WANT_WRITE && why != SSL_ERROR_WANT_READ) return false;
-		waitLocked();
-		return true;
+		return waitLocked();
 	}
 
 	bool read(char* data, size_t size) {
@@ -445,16 +655,22 @@ private:
 		eventfd_write(_hasUnsent, 1);
 	}
 
-	SSL*                 _ssl;
-	int                  _fd;
-	std::mutex           _sslMutex;
+	SSL*                 _ssl{nullptr};
+	std::atomic<int>     _fd{-1};
+	std::mutex           _sslMutex;  ///< The last one to be locked
 	std::string          _unsent;
 	int                  _hasUnsent{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
 	std::deque<uint16_t> _freeTags;
 	std::vector<uint32_t> _freeFids;
 	uint32_t             _lastFid{0};
-	bool                 _isLost{false};
-	std::mutex           _receiving;     ///< Of the thread that takes responses. Locked before 'state'
+	std::atomic<bool>    _isParked{false};     ///< Requests are kept, except those for recovery
+	std::atomic<bool>    _isConnected{false};  ///< While it is parked: the server has accepted the user again
+	bool                 _isGivenUp{false};   ///< Requests fail
+	Clock::time_point    _parkedAt{};
+	std::atomic<Clock::time_point> _heardAt{Clock::now()};
+	uint64_t             _lastNumber{0};
+	std::map<uint64_t, std::shared_ptr<Batch>> _unanswered;  ///< In the order in which they were sent
+	std::recursive_mutex _receiving;     ///< Of the thread that takes responses. Locked before 'state'
 	bool                 _hasFailed{false};  ///< Protected by _receiving
 	std::atomic<size_t>  _batches{0};    ///< Sent, and not answered completely
 	std::atomic<int64_t> _usualTime{0};  ///< Microseconds until a batch is answered
@@ -462,7 +678,7 @@ private:
 };
 
 Connection* server;
-fuse_session* session;
+fuse_session* session = nullptr;
 
 template <typename... R>
 std::vector<Request> together(R&&... requests) {
@@ -470,6 +686,139 @@ std::vector<Request> together(R&&... requests) {
 	(result.push_back(std::move(requests)), ...);
 	return result;
 }
+
+// ---- Questions of the kernel ----------------------------------------------------------------------------------------
+
+/// What the kernel asks. The answer may come late or never, if the server is away. The program that waits for it can be
+/// killed then, but only if this program answers. So a question can be answered twice, and only the first one counts.
+class Question {
+public:
+	explicit Question(fuse_req_t request) : _asked{std::make_shared<Asked>()} {
+		_asked->request = request;
+		uint64_t number;
+		{
+			std::lock_guard lock{state};
+			number = _asked->number = ++lastNumber;
+			waiting.emplace(number, _asked);
+		}
+		fuse_req_interrupt_func(request, onInterrupt, reinterpret_cast<void*>(number));
+	}
+
+	bool isAnswered() const { return !_asked->request; }
+
+	/// To answer it now. Null if that was done.
+	fuse_req_t take() const {
+		std::lock_guard lock{state};
+		if (_asked->request) {
+			waiting.erase(_asked->number);
+			interrupted.erase(_asked->number);
+		}
+		return std::exchange(_asked->request, nullptr);
+	}
+
+	static bool isAnyInterrupted() { return !interrupted.empty(); }
+
+	/// Answer the questions of programs that have been killed.
+	static void answerKilled() {
+		std::lock_guard lock{state};
+		for (auto const number : std::set<uint64_t>{interrupted}) {
+			auto const& asked = waiting.at(number);
+			if (!isKilled(fuse_req_ctx(asked->request)->pid)) continue;
+			auto* const request = std::exchange(asked->request, nullptr);
+			waiting.erase(number);
+			interrupted.erase(number);
+			::fuse_reply_err(request, EINTR);
+		}
+	}
+
+private:
+	struct Asked {
+		fuse_req_t request{nullptr};
+		uint64_t   number{0};
+	};
+
+	/// Any signal does this, also one that the program handles. libfuse holds a lock here, so do not answer now.
+	static void onInterrupt(fuse_req_t, void* number) {
+		std::lock_guard lock{state};
+		if (waiting.count(reinterpret_cast<uint64_t>(number)) == 0) return;
+		interrupted.insert(reinterpret_cast<uint64_t>(number));
+		trouble.notify_all();
+	}
+
+	/// The kernel adds SIGKILL to what waits for a thread when any signal is going to end it.
+	static bool isKilled(pid_t thread) {
+		char path[64];
+		snprintf(path, sizeof(path), "/proc/%d/status", static_cast<int>(thread));
+		std::unique_ptr<FILE, int (*)(FILE*)> const status{fopen(path, "re"), fclose};
+		if (!status) return false;
+		char line[256];
+		while (fgets(line, sizeof(line), status.get())) {
+			if (strncmp(line, "SigPnd:", 7) != 0 && strncmp(line, "ShdPnd:", 7) != 0) continue;
+			if (strtoull(line + 7, nullptr, 16) & (1ULL << (SIGKILL - 1))) return true;
+		}
+		return false;
+	}
+
+	static inline uint64_t lastNumber{0};
+	static inline std::unordered_map<uint64_t, std::shared_ptr<Asked>> waiting;
+	static inline std::set<uint64_t> interrupted;
+
+	std::shared_ptr<Asked> _asked;
+};
+
+/// Makes a function that takes a Question one that libfuse can call.
+template <auto Operation>
+struct Asking;
+template <typename... Args, void (*Operation)(Question const&, Args...)>
+struct Asking<Operation> {
+	static void call(fuse_req_t request, Args... arguments) { Operation(Question{request}, arguments...); }
+};
+
+// As the functions of libfuse. They return 0 if the kernel has got the answer. What it was given has to be taken back
+// otherwise, which is done here for entries.
+
+void forgetNode(fuse_ino_t inode, uint64_t lookups);
+
+int fuse_reply_err(Question const& question, int error) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_err(request, error) : -ENOENT;
+}
+int fuse_reply_entry(Question const& question, fuse_entry_param const* entry) {
+	auto* const request = question.take();
+	int const result = request ? ::fuse_reply_entry(request, entry) : -ENOENT;
+	if (result != 0 && entry->ino != 0) forgetNode(entry->ino, 1);
+	return result;
+}
+int fuse_reply_create(Question const& question, fuse_entry_param const* entry, fuse_file_info const* info) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_create(request, entry, info) : -ENOENT;
+}
+int fuse_reply_open(Question const& question, fuse_file_info const* info) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_open(request, info) : -ENOENT;
+}
+int fuse_reply_attr(Question const& question, struct stat const* attributes, double timeout) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_attr(request, attributes, timeout) : -ENOENT;
+}
+int fuse_reply_readlink(Question const& question, char const* target) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_readlink(request, target) : -ENOENT;
+}
+int fuse_reply_write(Question const& question, size_t count) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_write(request, count) : -ENOENT;
+}
+int fuse_reply_buf(Question const& question, char const* data, size_t size) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_buf(request, data, size) : -ENOENT;
+}
+int fuse_reply_iov(Question const& question, iovec const* parts, int count) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_iov(request, parts, count) : -ENOENT;
+}
+
+// ---- Requests -------------------------------------------------------------------------------------------------------
 
 // "add" returns a reference, so without the move they would be copied
 // cppcheck-suppress-begin returnStdMoveLocal
@@ -519,6 +868,17 @@ struct Attributes : stat {
 
 struct Entry;
 
+/// Data that is being written, or waits for that
+struct Writing {
+	uint64_t             offset;
+	size_t               size;
+	std::vector<Request> request;  ///< Until it is sent
+
+	bool overlaps(Writing const& other) const {
+		return offset < other.offset + other.size && other.offset < offset + size;
+	}
+};
+
 struct Node {
 	uint32_t    fid{NoFid};
 	uint64_t    lookups{0};
@@ -527,11 +887,18 @@ struct Node {
 	Clock::time_point until{};         ///< How long the attributes can be used, if it is watched
 	std::unordered_map<std::string, Child> children;  ///< Of a directory that is watched
 	std::shared_ptr<std::deque<Entry>> listing;       ///< Of a directory: valid as long as 'names'
-	unsigned    writing{0};   ///< Requests to write without a response yet
-	std::deque<std::pair<fuse_req_t, size_t>> held;  ///< Those of them that a program still waits for, and their sizes
+	std::list<Writing> writes;      ///< Sent, without a response yet
+	std::list<Writing> laterWrites;  ///< Those of a place that is being written: servers promise no order for them
+	bool isWriting() const { return !writes.empty() || !laterWrites.empty(); }
+	std::deque<std::pair<Question, size_t>> held;  ///< Those of them that a program still waits for, and their sizes
 	unsigned    changes{0};   ///< Counts what makes data that was read before useless
 	int         error{0};     ///< Of a write that was already reported as done
 	uint64_t    parent{0};    ///< Inode number of the directory it was looked up in
+	std::string name;         ///< There, to find the file again on a new connection
+	bool        isStale{false};       ///< It was not found again, so the server does not know the fid
+	Clock::time_point wroteAt{};      ///< When the server confirmed a write that was not synced since
+	Clock::time_point unsafeUntil{};  ///< The server may have lost such a write
+	std::string target;       ///< Of a symbolic link, once it was read
 	int         habit{0};     ///< Of a directory: how often files were opened after they were looked up
 	std::optional<std::set<std::string, std::less<>>> names;  ///< Of a directory: all that can exist
 	Clock::time_point namesUntil;
@@ -546,6 +913,8 @@ struct OpenFile {
 	uint64_t next{0};       ///< Where a program that reads in order goes on
 	bool     isSequential{true};
 	std::vector<std::shared_ptr<Block>> blocks;  ///< Read ahead, or about to arrive
+	uint32_t flags{O_RDONLY};  ///< To open it again
+	bool     isUnsafe{false};  ///< The server may have lost what was written
 };
 
 struct Entry {
@@ -554,6 +923,7 @@ struct Entry {
 	uint8_t     type{0};
 	uint64_t    inode{0};
 	int         error{0};
+	bool        isHere{false};  ///< The attributes have arrived, and the server knows the fid
 	Attributes  attributes{};
 	uint64_t    since{0};  ///< When the attributes were asked for, see changed()
 };
@@ -573,6 +943,8 @@ struct OpenDirectory {
 
 Node root;
 std::unordered_map<uint64_t, Node*> nodes;  ///< By inode number
+std::set<OpenFile*> openFiles;              ///< Those that the server has opened
+std::set<OpenDirectory*> openDirectories;
 
 Node* nodeOf(fuse_ino_t inode) { return inode == FUSE_ROOT_ID ? &root : reinterpret_cast<Node*>(inode); }
 
@@ -628,7 +1000,7 @@ Clock::time_point timeLimit(Node const& node, uint64_t since) {
 
 /// Whether the attributes can be used without asking.
 bool isKnown(Node const& node) {
-	return options.news && node.isWatched && node.writing == 0 && Clock::now() < node.until && isInTouch();
+	return options.news && node.isWatched && !node.isWriting() && Clock::now() < node.until && isInTouch();
 }
 
 void forgetNames(Node& directory) {
@@ -665,6 +1037,14 @@ Node* lastChild(Node const& directory, std::string const& name) {
 	if (child == directory.children.end()) return nullptr;
 	auto const node = nodes.find(child->second.inode);
 	return node == nodes.end() ? nullptr : node->second;
+}
+
+/// Remember where a node is.
+void place(Node& node, Node& directory, std::string const& name) {
+	if (&node == &root) return;
+	node.parent = directory.attributes.st_ino;
+	node.name = name;
+	directory.children[name].inode = node.attributes.st_ino;
 }
 
 /// What a name is, if it can be used without asking
@@ -748,7 +1128,7 @@ void listen() {
 		// If there was room for more, this was all that the server knew
 		if (size + 16 + 255 <= NewsSize) heardAt = std::max(heardAt, sent);
 		listen();
-	}, true);
+	}, {Purpose::News});
 }
 
 /// As long as something is remembered, make sure that the server is still there.
@@ -797,7 +1177,7 @@ bool readAttributes(Response& response, Node& node, uint64_t since) {
 
 /// Do something once nothing is being written to the file, so that the server knows its size and content.
 void onceWritten(Node& node, std::function<void()> what) {
-	if (node.writing == 0) {
+	if (!node.isWriting()) {
 		what();
 	} else {
 		node.written.push_back(std::move(what));
@@ -811,7 +1191,12 @@ Node* remember(uint32_t fid, Attributes const& attributes, uint64_t since) {
 		server->clunk(fid);
 		return &root;
 	}
-	if (node) {
+	if (node && node->isStale) {
+		server->forget(node->fid);  // The server does not know it
+		node->fid = fid;
+		node->isStale = false;
+		node->isWatched = attributes.isWatched;
+	} else if (node) {
 		server->clunk(fid);
 	} else {
 		node = new Node;
@@ -833,8 +1218,8 @@ fuse_entry_param entryOf(Node const& node, Node const& directory, std::string co
 	return entry;
 }
 
-void confirmEntry(fuse_req_t request, Node* node, Node* directory, std::string const& name) {
-	if (node->writing == 0) {
+void confirmEntry(Question const& request, Node* node, Node* directory, std::string const& name) {
+	if (!node->isWriting()) {
 		auto const entry = entryOf(*node, *directory, name);
 		fuse_reply_entry(request, &entry);
 		return;
@@ -888,7 +1273,7 @@ bool hasKnownNames(Node const& directory) {
 			&& (!options.news || !directory.isWatched || isInTouch());
 }
 
-void replyMissing(fuse_req_t request, double time) {
+void replyMissing(Question const& request, double time) {
 	if (!options.news || time == 0) {
 		fuse_reply_err(request, ENOENT);
 		return;
@@ -898,7 +1283,21 @@ void replyMissing(fuse_req_t request, double time) {
 	fuse_reply_entry(request, &missing);
 }
 
-void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
+void closeFile(OpenFile* file) {
+	onceWritten(*file->node, [=] {
+		server->clunk(file->fid);
+		openFiles.erase(file);
+		delete file;
+	});
+}
+/// The server has opened it. Close it again if nobody waits for it any more.
+void replyOpened(Question const& request, OpenFile* file, fuse_file_info const& info) {
+	file->isUnsafe = Clock::now() < file->node->unsafeUntil;
+	openFiles.insert(file);
+	if (fuse_reply_open(request, &info) != 0) closeFile(file);
+}
+
+void lookup(Question const& request, fuse_ino_t parent, char const* name) {
 	std::lock_guard lock{state};
 	auto& directory = *nodeOf(parent);
 	if (hasKnownNames(directory) && directory.names->find(name) == directory.names->end()) {
@@ -965,14 +1364,14 @@ void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
 		}
 		if (ahead) {
 			auto const known = nodes.find(attributes.st_ino);
-			if (known != nodes.end() && known->second && known->second->writing > 0) {
+			if (known != nodes.end() && known->second && known->second->isWriting()) {
 				server->clunk(ahead->fid);
 				ahead.reset();
 			}
 		}
 		auto* node = remember(fid, attributes, since);
 		learnChild(*directory, name, attributes.st_ino, since);
-		node->parent = directory->attributes.st_ino;
+		place(*node, *directory, name);
 		if (ahead) {
 			dropAhead(*node);
 			ahead->block->changes = node->changes;
@@ -980,6 +1379,35 @@ void lookup(fuse_req_t request, fuse_ino_t parent, char const* name) {
 		}
 		confirmEntry(request, node, directory, name);
 	});
+}
+
+struct Forgotten {
+	Node*    node;
+	uint64_t number;   ///< The last request that can be about it
+	bool     isQuiet;  ///< Nothing waits for writes to the file, which could make more requests
+};
+std::deque<Forgotten> forgotten;
+
+/// If a program was killed, the kernel can forget a node while there are requests for it. So it is kept until they are
+/// answered, and its fid too: with another file under the same number, they would change that.
+void deleteForgotten() {
+	while (!forgotten.empty()) {
+		auto& [node, number, isQuiet] = forgotten.front();
+		if (node->isWriting() || !node->written.empty()) return;
+		if (!isQuiet) {
+			isQuiet = true;
+			number = server->lastNumber();
+		}
+		if (!server->isAnsweredUpTo(number)) return;
+		auto* const old = node;
+		forgotten.pop_front();
+		if (old->isStale) {
+			server->forget(old->fid);
+		} else {
+			server->clunk(old->fid);
+		}
+		delete old;
+	}
 }
 
 void forgetNode(fuse_ino_t inode, uint64_t lookups) {
@@ -990,8 +1418,8 @@ void forgetNode(fuse_ino_t inode, uint64_t lookups) {
 	if (node->lookups > 0) return;
 	nodes.erase(node->attributes.st_ino);
 	dropAhead(*node);
-	server->clunk(node->fid);
-	delete node;
+	forgotten.push_back({node, server->lastNumber(), false});
+	deleteForgotten();
 }
 void forget(fuse_req_t request, fuse_ino_t inode, uint64_t lookups) {
 	forgetNode(inode, lookups);
@@ -1002,7 +1430,7 @@ void forgetMulti(fuse_req_t request, size_t count, fuse_forget_data* forgets) {
 	fuse_reply_none(request);
 }
 
-void getattr(fuse_req_t request, fuse_ino_t inode, fuse_file_info*) {
+void getattr(Question const& request, fuse_ino_t inode, fuse_file_info*) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
 	if (isKnown(*node)) {
@@ -1020,7 +1448,7 @@ void getattr(fuse_req_t request, fuse_ino_t inode, fuse_file_info*) {
 	});
 }
 
-void setattr(fuse_req_t request, fuse_ino_t inode, struct stat* wanted, int what, fuse_file_info*) {
+void setattr(Question const& request, fuse_ino_t inode, struct stat* wanted, int what, fuse_file_info*) {
 	uint32_t valid = 0;
 	auto const add = [&](int ours, uint32_t theirs) { if (what & ours) valid |= theirs; };
 	add(FUSE_SET_ATTR_MODE, 0x1);
@@ -1053,7 +1481,7 @@ void setattr(fuse_req_t request, fuse_ino_t inode, struct stat* wanted, int what
 			}
 		});
 	};
-	if (options.ordered) {
+	if (options.ordered && node->laterWrites.empty()) {
 		change();
 	} else {
 		onceWritten(*node, change);
@@ -1087,7 +1515,7 @@ void requestBlock(OpenFile& file, uint64_t offset, uint32_t size) {
 	});
 }
 
-void replyData(fuse_req_t request, Block const& block, uint64_t offset, size_t size) {
+void replyData(Question const& request, Block const& block, uint64_t offset, size_t size) {
 	if (block.error) {
 		fuse_reply_err(request, block.error);
 		return;
@@ -1114,7 +1542,7 @@ Blocks findBlocks(Blocks const& blocks, uint64_t offset, size_t size) {
 }
 
 /// Reply with a range from blocks that are all here. A block that is not full is the end of the file.
-void replyBlocks(fuse_req_t request, Blocks const& blocks, uint64_t offset, size_t size) {
+void replyBlocks(Question const& request, Blocks const& blocks, uint64_t offset, size_t size) {
 	std::vector<iovec> parts;
 	for (auto const& block : blocks) {
 		if (block->error) {
@@ -1131,7 +1559,7 @@ void replyBlocks(fuse_req_t request, Blocks const& blocks, uint64_t offset, size
 	fuse_reply_iov(request, parts.data(), static_cast<int>(parts.size()));
 }
 
-void readFile(fuse_req_t request, fuse_ino_t, size_t size, off_t at, fuse_file_info* info) {
+void readFile(Question const& request, fuse_ino_t, size_t size, off_t at, fuse_file_info* info) {
 	auto const offset = static_cast<uint64_t>(at);
 	std::lock_guard lock{state};
 	auto& file = *reinterpret_cast<OpenFile*>(info->fh);
@@ -1179,36 +1607,41 @@ void readFile(fuse_req_t request, fuse_ino_t, size_t size, off_t at, fuse_file_i
 	});
 }
 
-void open(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
+void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
 	auto const opened = *info;
-	bool const isRead = (opened.flags & O_ACCMODE) == O_RDONLY;
+	bool const isTruncated = (opened.flags & O_TRUNC) != 0;  // libfuse has the kernel leave that to this program
+	bool const isRead = (opened.flags & O_ACCMODE) == O_RDONLY && !isTruncated;
 	if (auto const parent = nodes.find(node->parent); isRead && parent != nodes.end() && parent->second) {
 		parent->second->habit = std::min(parent->second->habit + 2, 8);
 	}
 	if (node->ahead) {
 		auto const ahead = node->ahead;
-		if (isRead && node->writing == 0 && ahead->block->changes == node->changes && Clock::now() < ahead->until) {
+		if (isRead && !node->isWriting() && ahead->block->changes == node->changes && Clock::now() < ahead->until) {
 			node->ahead.reset();
 			auto reply = opened;
 			reply.fh = reinterpret_cast<uint64_t>(new OpenFile{node, ahead->fid, false, 0, true, {ahead->block}});
 			reply.keep_cache = true;  // The attributes are as new as this, and the kernel has compared them
-			fuse_reply_open(request, &reply);
+			replyOpened(request, reinterpret_cast<OpenFile*>(reply.fh), reply);
 			return;
 		}
 		dropAhead(*node);
 	}
 	onceWritten(*node, [=] {
-		if (opened.flags & O_TRUNC) changed(*node);
+		if (isTruncated) {
+			changed(*node);
+			++node->changes;
+		}
 		auto* file = new OpenFile{node, server->newFid(), false, 0, true, {}};
+		file->flags = static_cast<uint32_t>(opened.flags & (O_ACCMODE | O_DIRECT));
 		auto requests = together(walk(node->fid, file->fid),
-				std::move(Request{LOpen}.add(file->fid).add(uint32_t(opened.flags & (O_ACCMODE | O_DIRECT)))),
+				std::move(Request{LOpen}.add(file->fid).add(file->flags | (isTruncated ? O_TRUNC : 0U))),
 				getAttr(file->fid));
 		// What the file most likely is going to be read for. The size is from the lookup just before.
 		auto const size = static_cast<uint64_t>(node->attributes.st_size);
 		std::shared_ptr<Block> first;
-		if (options.prefetch && (opened.flags & O_ACCMODE) == O_RDONLY && size > 0 && size <= BlockSize) {
+		if (options.prefetch && isRead && size > 0 && size <= BlockSize) {
 			requests.push_back(read(file->fid, 0, BlockSize));
 			first = newBlock(*file, 0, BlockSize);
 		}
@@ -1238,14 +1671,14 @@ void open(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
 				fuse_lowlevel_notify_inval_inode(session, reinterpret_cast<fuse_ino_t>(node), -1, 0);
 			}
 			if (first) arrive(*first, std::move(responses[3]));
-			fuse_reply_open(request, &reply);
+			replyOpened(request, file, reply);
 		});
 	});
 }
 
 // ---- Writing --------------------------------------------------------------------------------------------------------
 
-void create(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode, fuse_file_info* info) {
+void create(Question const& request, fuse_ino_t parent, char const* name, mode_t mode, fuse_file_info* info) {
 	auto const opened = *info;
 	std::lock_guard lock{state};
 	auto const parentFid = nodeOf(parent)->fid;
@@ -1277,55 +1710,89 @@ void create(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode
 		}
 		auto* node = remember(nodeFid, attributes, since);
 		learnChild(*directory, name, attributes.st_ino, since);
+		place(*node, *directory, name);
 		auto const entry = entryOf(*node, *directory, name);
+		auto* const file = new OpenFile{node, fid, false, 0, true, {}};
+		file->flags = static_cast<uint32_t>(opened.flags & O_ACCMODE);
+		openFiles.insert(file);
 		auto reply = opened;
-		reply.fh = reinterpret_cast<uint64_t>(new OpenFile{node, fid, false, 0, true, {}});
-		fuse_reply_create(request, &entry, &reply);
+		reply.fh = reinterpret_cast<uint64_t>(file);
+		if (fuse_reply_create(request, &entry, &reply) != 0) {
+			closeFile(file);
+			forgetNode(entry.ino, 1);
+		}
 	});
 }
 
+void sendWrites(Node& node);
+
+/// A write was answered.
+void finishWrite(Node& node, std::list<Writing>::iterator write, int error) {
+	if (error) {
+		node.error = error;
+	} else {
+		node.wroteAt = Clock::now();
+	}
+	node.writes.erase(write);
+	changed(node);  // Attributes that were asked for meanwhile can be those of before
+	sendWrites(node);
+	if (!node.held.empty()) {
+		// As soon as any write is done, not this one: by then all are done, and the network has nothing to do
+		auto const [next, length] = node.held.front();
+		node.held.pop_front();
+		fuse_reply_write(next, length);
+	}
+	if (!node.isWriting()) {
+		for (auto& what : std::exchange(node.written, {})) what();
+	}
+}
+
+/// Send the writes that have to wait for no other one any more.
+void sendWrites(Node& node) {
+	auto& later = node.laterWrites;
+	for (auto next = later.begin(); next != later.end();) {
+		auto const isBefore = [&](Writing const& other) { return other.overlaps(*next); };
+		if (std::any_of(node.writes.begin(), node.writes.end(), isBefore) ||
+			std::any_of(later.begin(), next, isBefore)) {
+			++next;
+			continue;
+		}
+		auto const write = next;
+		node.writes.splice(node.writes.end(), later, write);
+		server->send(std::exchange(write->request, {}), [&node, write](Responses& responses) {
+			int const error = responses[0].error();
+			finishWrite(node, write, error ? error : responses[0].get<uint32_t>() == write->size ? 0 : EIO);
+		});
+		next = later.begin();  // If the server was given up, the answer has come already, and has changed this list
+	}
+}
+
 /// The program goes on while the server writes, up to a limit. Errors are reported when it closes the file or syncs.
-void writeFile(fuse_req_t request, fuse_ino_t inode, char const* data, size_t size, off_t offset,
+void writeFile(Question const& request, fuse_ino_t inode, char const* data, size_t size, off_t offset,
 			   fuse_file_info* info) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
 	auto& file = *reinterpret_cast<OpenFile*>(info->fh);
 	file.hasWritten = true;
 	++node->changes;
-	++node->writing;
 	changed(*node);
-	bool const goesOn = options.writeBehind;
-	if (goesOn && node->writing <= MaxWritesBehind) {
+	auto const at = static_cast<uint64_t>(offset);
+	node->laterWrites.push_back({at, size, together(std::move(Request{Write}.add(file.fid).add(at)
+			.add(static_cast<uint32_t>(size)).addData(data, size)))});
+	if (!options.writeBehind) {
+		onceWritten(*node, [=] {
+			int const error = std::exchange(node->error, 0);
+			error ? fuse_reply_err(request, error) : fuse_reply_write(request, size);
+		});
+	} else if (node->writes.size() + node->laterWrites.size() <= MaxWritesBehind) {
 		fuse_reply_write(request, size);
-	} else if (goesOn) {
+	} else {
 		node->held.emplace_back(request, size);
 	}
-	server->send(together(std::move(Request{Write}.add(file.fid).add(static_cast<uint64_t>(offset))
-			.add(static_cast<uint32_t>(size)).addData(data, size))), [=](Responses& responses) {
-		int const error = responses[0].error();
-		auto const count = error ? 0 : responses[0].get<uint32_t>();
-		if (goesOn) {
-			if (error || count != size) node->error = error ? error : EIO;
-		} else if (error) {
-			fuse_reply_err(request, error);
-		} else {
-			fuse_reply_write(request, count);
-		}
-		--node->writing;
-		changed(*node);  // Attributes that were asked for meanwhile can be those of before
-		if (!node->held.empty()) {
-			// As soon as any write is done, not this one: by then all are done, and the network has nothing to do
-			auto const [next, length] = node->held.front();
-			node->held.pop_front();
-			fuse_reply_write(next, length);
-		}
-		if (node->writing == 0) {
-			for (auto& what : std::exchange(node->written, {})) what();
-		}
-	});
+	sendWrites(*node);
 }
 
-void sync(fuse_req_t request, OpenFile& file, bool onDisk) {
+void sync(Question const& request, OpenFile& file, bool onDisk) {
 	std::lock_guard lock{state};
 	auto* node = file.node;
 	auto const finish = [=] { fuse_reply_err(request, std::exchange(node->error, 0)); };
@@ -1334,24 +1801,37 @@ void sync(fuse_req_t request, OpenFile& file, bool onDisk) {
 		return;
 	}
 	auto const fid = file.fid;
-	if (options.ordered) {
+	auto const synced = [=, file = &file](Response& response) {
+		if (int const error = response.error()) {
+			node->error = error;
+		} else if (openFiles.count(file) == 0) {
+			return;  // The program was killed
+		} else if (file->isUnsafe) {
+			node->error = EIO;
+			file->isUnsafe = false;
+			node->unsafeUntil = {};
+		} else if (!node->isWriting()) {
+			node->wroteAt = {};
+		}
+	};
+	if (options.ordered && node->laterWrites.empty()) {
 		server->send(together(std::move(Request{FSync}.add(fid).add(uint32_t{0}))), [=](Responses& responses) {
-			if (int const error = responses[0].error()) node->error = error;
+			synced(responses[0]);
 			onceWritten(*node, finish);
 		});
 		return;
 	}
 	onceWritten(*node, [=] {
 		server->send(together(std::move(Request{FSync}.add(fid).add(uint32_t{0}))), [=](Responses& responses) {
-			if (int const error = responses[0].error()) node->error = error;
+			synced(responses[0]);
 			finish();
 		});
 	});
 }
-void fsync(fuse_req_t request, fuse_ino_t, int, fuse_file_info* info) {
+void fsync(Question const& request, fuse_ino_t, int, fuse_file_info* info) {
 	sync(request, *reinterpret_cast<OpenFile*>(info->fh), true);
 }
-void flush(fuse_req_t request, fuse_ino_t, fuse_file_info* info) {
+void flush(Question const& request, fuse_ino_t, fuse_file_info* info) {
 	auto& file = *reinterpret_cast<OpenFile*>(info->fh);
 	if (!file.hasWritten) {
 		fuse_reply_err(request, 0);
@@ -1359,35 +1839,35 @@ void flush(fuse_req_t request, fuse_ino_t, fuse_file_info* info) {
 	}
 	sync(request, file, options.syncOnClose);
 }
-void release(fuse_req_t request, fuse_ino_t, fuse_file_info* info) {
+void release(Question const& request, fuse_ino_t, fuse_file_info* info) {
 	auto* file = reinterpret_cast<OpenFile*>(info->fh);
 	fuse_reply_err(request, 0);
 	std::lock_guard lock{state};
-	onceWritten(*file->node, [=] {
-		server->clunk(file->fid);
-		delete file;
-	});
+	closeFile(file);
 }
 
 // ---- Directories ----------------------------------------------------------------------------------------------------
 
-void replyDone(fuse_req_t request, std::vector<Request> requests, std::function<void()> onSuccess) {
-	server->send(std::move(requests), [=](Responses& responses) {
+/// Remove a name from a directory, by a request for that.
+void replyRemoved(Question const& request, Node const& directory, std::string const& name, Request remove,
+				  std::function<void()> onSuccess) {
+	auto const* const node = lastChild(directory, name);
+	Removal removal{directory.fid, name, node ? node->attributes.st_ino : 0};
+	server->send(together(std::move(remove)), [=](Responses& responses) {
 		int const error = responses[0].error();
 		if (!error) onSuccess();
 		fuse_reply_err(request, error);
-	});
+	}, {Purpose::Normal, std::move(removal)});
 }
 
-void mkdir(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode) {
-	std::lock_guard lock{state};
+/// Make a directory or a symbolic link, with a request for that.
+void makeNode(Question const& request, fuse_ino_t parent, char const* name, Request make) {
 	auto* const directory = nodeOf(parent);
+	bool const isDirectory = make.type() == MkDir;
 	auto const fid = server->newFid();
 	aboutToChange(*directory, name);
 	changeNames(*directory, name, true);
-	server->send(together(
-			std::move(Request{MkDir}.add(directory->fid).add(name).add(uint32_t{mode & 07777}).add(uint32_t{getgid()})),
-			walk(directory->fid, fid, name), getAttrAndWatch(fid)),
+	server->send(together(std::move(make), walk(directory->fid, fid, name), getAttrAndWatch(fid)),
 			[=, name = std::string{name}, since = changeCount](Responses& responses) {
 		Attributes attributes;
 		int const error = responses[0].error();
@@ -1400,21 +1880,48 @@ void mkdir(fuse_req_t request, fuse_ino_t parent, char const* name, mode_t mode)
 		} else {
 			auto* const node = remember(fid, attributes, since);
 			learnChild(*directory, name, attributes.st_ino, since);
-			learnNames(*node, {}, since);
+			place(*node, *directory, name);
+			if (isDirectory) learnNames(*node, {}, since);
 			confirmEntry(request, node, directory, name);
 		}
 	});
 }
-void removeName(fuse_req_t request, fuse_ino_t parent, char const* name, uint32_t flags) {
+void mkdir(Question const& request, fuse_ino_t parent, char const* name, mode_t mode) {
+	std::lock_guard lock{state};
+	makeNode(request, parent, name, std::move(Request{MkDir}.add(nodeOf(parent)->fid).add(name)
+			.add(uint32_t{mode & 07777}).add(uint32_t{getgid()})));
+}
+void symlink(Question const& request, char const* target, fuse_ino_t parent, char const* name) {
+	std::lock_guard lock{state};
+	makeNode(request, parent, name, std::move(Request{Symlink}.add(nodeOf(parent)->fid).add(name).add(target)
+			.add(uint32_t{getgid()})));
+}
+void readlink(Question const& request, fuse_ino_t inode) {
+	std::lock_guard lock{state};
+	auto* const node = nodeOf(inode);
+	if (!node->target.empty() && isKnown(*node)) {
+		fuse_reply_readlink(request, node->target.c_str());
+		return;
+	}
+	server->send(together(std::move(Request{ReadLink}.add(node->fid))), [=](Responses& responses) {
+		if (int const error = responses[0].error()) {
+			fuse_reply_err(request, error);
+			return;
+		}
+		node->target = responses[0].bytes(responses[0].get<uint16_t>());
+		fuse_reply_readlink(request, node->target.c_str());
+	});
+}
+void removeName(Question const& request, fuse_ino_t parent, char const* name, uint32_t flags) {
 	std::lock_guard lock{state};
 	auto* directory = nodeOf(parent);
 	aboutToChange(*directory, name);
-	replyDone(request, together(std::move(Request{UnlinkAt}.add(directory->fid).add(name).add(flags))),
+	replyRemoved(request, *directory, name, std::move(Request{UnlinkAt}.add(directory->fid).add(name).add(flags)),
 			[directory, name = std::string{name}] { changeNames(*directory, name, false); });
 }
-void unlink(fuse_req_t request, fuse_ino_t parent, char const* name) { removeName(request, parent, name, 0); }
-void rmdir(fuse_req_t request, fuse_ino_t parent, char const* name) { removeName(request, parent, name, 0x200); }
-void rename(fuse_req_t request, fuse_ino_t parent, char const* name, fuse_ino_t newParent, char const* newName,
+void unlink(Question const& request, fuse_ino_t parent, char const* name) { removeName(request, parent, name, 0); }
+void rmdir(Question const& request, fuse_ino_t parent, char const* name) { removeName(request, parent, name, 0x200); }
+void rename(Question const& request, fuse_ino_t parent, char const* name, fuse_ino_t newParent, char const* newName,
 			unsigned int flags) {
 	if (flags) {
 		fuse_reply_err(request, EINVAL);
@@ -1426,9 +1933,12 @@ void rename(fuse_req_t request, fuse_ino_t parent, char const* name, fuse_ino_t 
 	aboutToChange(*from, name);
 	aboutToChange(*to, newName);
 	changeNames(*to, newName, true);
-	replyDone(request, together(std::move(Request{RenameAt}.add(from->fid).add(name).add(to->fid).add(newName))),
+	replyRemoved(request, *from, name,
+			std::move(Request{RenameAt}.add(from->fid).add(name).add(to->fid).add(newName)),
 			[=, name = std::string{name}, newName = std::string{newName}] {
 		changeNames(*from, name, false);
+		auto* const node = lastChild(*from, name);
+		if (node && node->parent == from->attributes.st_ino && node->name == name) place(*node, *to, newName);
 		if (auto const child = from->children.find(name); child != from->children.end()) {
 			to->children[newName] = {child->second.inode, {}};  // To find the node when it changes again
 			from->children.erase(name);
@@ -1456,6 +1966,7 @@ void finishDirectory(OpenDirectory* directory) {
 	if (directory->isReleased) {
 		for (auto const& entry : directory->entries) if (entry.fid != NoFid) server->clunk(entry.fid);
 		if (directory->fid != NoFid) server->clunk(directory->fid);
+		openDirectories.erase(directory);
 		delete directory;
 	}
 }
@@ -1507,19 +2018,29 @@ void takeListing(OpenDirectory* directory, Response& response) {
 		for (size_t i = first; i < last; ++i) {
 			auto& entry = directory->entries[i];
 			if (entry.fid == NoFid) continue;
-			bool const isThere = !responses[at].error();
-			if (!isThere || !readAttributes(responses[at + 1], entry.attributes)) {
-				isThere ? server->clunk(entry.fid) : server->forget(entry.fid);  // Removed meanwhile
+			int const error = responses[at].error();
+			if (error || !readAttributes(responses[at + 1], entry.attributes)) {
+				error ? server->forget(entry.fid) : server->clunk(entry.fid);
 				entry.fid = NoFid;
-				entry.error = ENOENT;
+				// Removed meanwhile. With other errors the name stays, and whoever uses it is told the error
+				if (!error || error == ENOENT) entry.error = ENOENT;
 			}
+			entry.isHere = true;
 			at += 2;
 		}
 		finishDirectory(directory);
 	});
 }
 
-void opendir(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
+void replyOpened(Question const& request, OpenDirectory* directory, fuse_file_info reply) {
+	reply.fh = reinterpret_cast<uint64_t>(directory);
+	openDirectories.insert(directory);
+	if (fuse_reply_open(request, &reply) == 0) return;
+	directory->isReleased = true;
+	finishDirectory(directory);
+}
+
+void opendir(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	auto const opened = *info;
 	std::lock_guard lock{state};
 	auto* directory = new OpenDirectory;
@@ -1528,9 +2049,7 @@ void opendir(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
 	if (directory->node->listing && hasKnownNames(*directory->node)) {
 		directory->entries = *directory->node->listing;
 		directory->isComplete = directory->isLearned = true;
-		auto reply = opened;
-		reply.fh = reinterpret_cast<uint64_t>(directory);
-		fuse_reply_open(request, &reply);
+		replyOpened(request, directory, opened);
 		return;
 	}
 	directory->fid = server->newFid();
@@ -1550,16 +2069,15 @@ void opendir(fuse_req_t request, fuse_ino_t inode, fuse_file_info* info) {
 			return;
 		}
 		takeListing(directory, responses[2]);
-		auto reply = opened;
-		reply.fh = reinterpret_cast<uint64_t>(directory);
-		fuse_reply_open(request, &reply);
+		replyOpened(request, directory, opened);
 	});
 }
 
-void list(fuse_req_t request, size_t size, off_t offset, fuse_file_info* info, bool withAttributes) {
+void list(Question const& request, size_t size, off_t offset, fuse_file_info* info, bool withAttributes) {
 	std::lock_guard lock{state};
 	auto* directory = reinterpret_cast<OpenDirectory*>(info->fh);
 	auto const reply = [=] {
+		if (request.isAnswered()) return;
 		if (directory->error) {
 			fuse_reply_err(request, directory->error);
 			return;
@@ -1576,14 +2094,15 @@ void list(fuse_req_t request, size_t size, off_t offset, fuse_file_info* info, b
 			auto* const to = data.data() + used;
 			auto const add = [&] {
 				return withAttributes
-					? fuse_add_direntry_plus(request, to, size - used, entry.name.c_str(), &known, next)
-					: fuse_add_direntry(request, to, size - used, entry.name.c_str(), &known.attr, next);
+					? fuse_add_direntry_plus(nullptr, to, size - used, entry.name.c_str(), &known, next)
+					: fuse_add_direntry(nullptr, to, size - used, entry.name.c_str(), &known.attr, next);
 			};
-			if (fuse_add_direntry_plus(request, nullptr, 0, entry.name.c_str(), &known, next) > size - used) break;
+			if (fuse_add_direntry_plus(nullptr, nullptr, 0, entry.name.c_str(), &known, next) > size - used) break;
 			if (withAttributes && entry.fid != NoFid) {
 				auto* const node = remember(entry.fid, entry.attributes, entry.since);
 				entry.fid = NoFid;
 				learnChild(*directory->node, entry.name, entry.attributes.st_ino, entry.since);
+				place(*node, *directory->node, entry.name);
 				known = entryOf(*node, *directory->node, entry.name);
 			} else if (withAttributes && knownChild(*directory->node, entry.name)) {
 				if (auto* const node = lastChild(*directory->node, entry.name); node && isKnown(*node)) {
@@ -1601,18 +2120,155 @@ void list(fuse_req_t request, size_t size, off_t offset, fuse_file_info* info, b
 		directory->waiting.push_back(reply);
 	}
 }
-void readdir(fuse_req_t request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* info) {
+void readdir(Question const& request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* info) {
 	list(request, size, offset, info, false);
 }
-void readdirplus(fuse_req_t request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* info) {
+void readdirplus(Question const& request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* info) {
 	list(request, size, offset, info, true);
 }
-void releasedir(fuse_req_t request, fuse_ino_t, fuse_file_info* info) {
+void releasedir(Question const& request, fuse_ino_t, fuse_file_info* info) {
 	auto* directory = reinterpret_cast<OpenDirectory*>(info->fh);
 	fuse_reply_err(request, 0);
 	std::lock_guard lock{state};
 	directory->isReleased = true;
 	finishDirectory(directory);
+}
+
+// ---- Connecting again -----------------------------------------------------------------------------------------------
+//
+// The server has forgotten all fids. Files are looked for by the names they had, one level of directories after
+// another, and get the same fids as before, so that all requests that wait are still right. What was not answered is
+// sent again. Whoever has removed or renamed a file meanwhile makes it stale: the kernel looks for its name again then,
+// but programs that have it open get errors.
+
+constexpr size_t MaxAtOnce = 5000;  ///< Files, as there are only so many tags
+
+struct Recovery {
+	std::deque<std::vector<uint64_t>> levels;  ///< Inode numbers of nodes, with those of directories first
+	size_t                            pending{0};
+	size_t                            stale{0};
+};
+
+/// Drop what belonged to the old connection, and find out in which order nodes have to be looked for.
+std::shared_ptr<Recovery> planRecovery() {
+	auto plan = std::make_shared<Recovery>();
+	forgetAll();
+	auto const now = Clock::now();
+	std::unordered_map<uint64_t, std::vector<uint64_t>> children;
+	for (auto const& [inode, node] : nodes) {
+		if (!node) continue;
+		if (auto const ahead = std::exchange(node->ahead, {})) server->forget(ahead->fid);
+		if (node->wroteAt != Clock::time_point{} && now < node->wroteAt + UnsafeTime) {
+			// Until somebody syncs the file, or it would have been written again
+			node->unsafeUntil = now + 10 * UnsafeTime;
+		}
+		node->wroteAt = {};
+		if (node == &root) continue;
+		node->isStale = true;
+		children[node->parent].push_back(inode);
+	}
+	for (auto const& each : forgotten) each.node->isStale = true;
+	for (auto* const file : openFiles) {
+		if (now < file->node->unsafeUntil) file->isUnsafe = true;
+	}
+	for (auto* const directory : openDirectories) {
+		for (auto& entry : directory->entries) {
+			if (entry.isHere && entry.fid != NoFid) server->forget(std::exchange(entry.fid, NoFid));
+		}
+	}
+	std::vector<uint64_t> level{root.attributes.st_ino};
+	while (!level.empty()) {
+		std::vector<uint64_t> next;
+		for (auto const inode : level) {
+			auto const found = children.find(inode);
+			if (found == children.end()) continue;
+			next.insert(next.end(), found->second.begin(), found->second.end());
+			children.erase(found);  // Each only once, whatever the parents are
+		}
+		for (size_t at = 0; at < next.size(); at += MaxAtOnce) {
+			auto const end = next.begin() + static_cast<std::ptrdiff_t>(std::min(at + MaxAtOnce, next.size()));
+			plan->levels.emplace_back(next.begin() + static_cast<std::ptrdiff_t>(at), end);
+		}
+		level = std::move(next);
+	}
+	return plan;
+}
+
+void sendRecovery(std::shared_ptr<Recovery> const& plan, std::vector<Request> requests, Done done,
+				  void (*next)(std::shared_ptr<Recovery> const&)) {
+	++plan->pending;
+	server->send(std::move(requests), [=](Responses& responses) {
+		done(responses);
+		if (--plan->pending == 0) next(plan);
+	}, {Purpose::Recovery});
+}
+
+void finishRecovery(std::shared_ptr<Recovery> const& plan) {
+	report(plan->stale == 0 ? "connected again"
+			: "connected again. Files that were not found any more: " + std::to_string(plan->stale), LOG_NOTICE);
+	server->resume();
+	if (options.news) listen();
+}
+
+/// Open again what programs have open.
+void recoverOpen(std::shared_ptr<Recovery> const& plan) {
+	++plan->pending;
+	for (auto* const file : openFiles) {
+		if (file->node->isStale) continue;
+		auto const fid = file->fid;
+		sendRecovery(plan, together(walk(file->node->fid, fid), std::move(Request{LOpen}.add(fid).add(file->flags))),
+				[=](Responses& responses) {
+			if (!responses[0].error() && responses[1].error()) server->drop(fid);
+		}, finishRecovery);
+	}
+	for (auto* const directory : openDirectories) {
+		if (directory->node->isStale || directory->fid == NoFid || directory->isComplete) continue;
+		auto const fid = directory->fid;
+		sendRecovery(plan, together(walk(directory->node->fid, fid),
+				std::move(Request{LOpen}.add(fid).add(uint32_t{O_RDONLY | O_DIRECTORY}))), [=](Responses& responses) {
+			if (!responses[0].error() && responses[1].error()) server->drop(fid);
+		}, finishRecovery);
+	}
+	if (--plan->pending == 0) finishRecovery(plan);
+}
+
+/// Find the files of the next level.
+void recoverNodes(std::shared_ptr<Recovery> const& plan) {
+	if (plan->levels.empty()) {
+		plan->stale = static_cast<size_t>(std::count_if(nodes.begin(), nodes.end(),
+				[](auto const& each) { return each.second && each.second->isStale; }));
+		recoverOpen(plan);
+		return;
+	}
+	auto const level = std::move(plan->levels.front());
+	plan->levels.pop_front();
+	++plan->pending;
+	for (auto const inode : level) {
+		auto const found = nodes.find(inode);
+		if (found == nodes.end() || !found->second) continue;  // The kernel has forgotten it meanwhile
+		auto const* const node = found->second;
+		auto const parent = nodes.find(node->parent);
+		if (parent == nodes.end() || !parent->second || parent->second->isStale) continue;
+		auto const fid = node->fid;
+		sendRecovery(plan, together(walk(parent->second->fid, fid, node->name), getAttrAndWatch(fid)),
+				[=](Responses& responses) {
+			if (responses[0].error()) return;
+			Attributes attributes;
+			bool const isRead = readAttributes(responses[1], attributes);
+			auto const known = nodes.find(inode);
+			auto* const same = known == nodes.end() ? nullptr : known->second;
+			if (!same || same->fid != fid) return;  // Forgotten: a clunk for the fid is going to be sent
+			bool const isSameType = (attributes.st_mode & S_IFMT) == (same->attributes.st_mode & S_IFMT);
+			if (!isRead || attributes.st_ino != inode || !isSameType) {
+				server->drop(fid);  // Another file has the name now
+				return;
+			}
+			same->attributes = attributes;
+			same->isWatched = attributes.isWatched;
+			same->isStale = false;
+		}, recoverNodes);
+	}
+	if (--plan->pending == 0) recoverNodes(plan);
 }
 
 // ---- Start ----------------------------------------------------------------------------------------------------------
@@ -1627,6 +2283,34 @@ void init(void*, fuse_conn_info* connection) {
 	fuse_set_feature_flag(connection, FUSE_CAP_PARALLEL_DIROPS);
 }
 
+fuse_lowlevel_ops allOperations() {
+	fuse_lowlevel_ops operations{};
+	operations.init = init;
+	operations.lookup = Asking<lookup>::call;
+	operations.forget = forget;
+	operations.forget_multi = forgetMulti;
+	operations.getattr = Asking<getattr>::call;
+	operations.setattr = Asking<setattr>::call;
+	operations.open = Asking<open>::call;
+	operations.read = Asking<readFile>::call;
+	operations.write = Asking<writeFile>::call;
+	operations.flush = Asking<flush>::call;
+	operations.fsync = Asking<fsync>::call;
+	operations.release = Asking<release>::call;
+	operations.create = Asking<create>::call;
+	operations.mkdir = Asking<mkdir>::call;
+	operations.symlink = Asking<symlink>::call;
+	operations.readlink = Asking<readlink>::call;
+	operations.unlink = Asking<unlink>::call;
+	operations.rmdir = Asking<rmdir>::call;
+	operations.rename = Asking<rename>::call;
+	operations.opendir = Asking<opendir>::call;
+	operations.readdir = Asking<readdir>::call;
+	operations.readdirplus = Asking<readdirplus>::call;
+	operations.releasedir = Asking<releasedir>::call;
+	return operations;
+}
+
 /// Propose a version, and tell what the server answers. Empty if there is no answer that can be used.
 std::string negotiate(char const* version) {
 	std::string answer;
@@ -1634,7 +2318,7 @@ std::string negotiate(char const* version) {
 		if (!responses[0].error() && responses[0].get<uint32_t>() >= WriteSize + 24) {
 			answer = responses[0].bytes(responses[0].get<uint16_t>());
 		}
-	});
+	}, {Purpose::Recovery});
 	return server->receiveOne() ? answer : std::string{};
 }
 
@@ -1658,18 +2342,131 @@ bool attach(char const* user, char const* tree) {
 	}
 	root.fid = server->newFid();
 	server->send(together(std::move(Request{Attach}.add(root.fid).add(NoFid).add(user).add(tree).add(NoFid))),
-			[&](Responses& responses) { isAccepted = !responses[0].error(); });
+			[&](Responses& responses) { isAccepted = !responses[0].error(); }, {Purpose::Recovery});
 	if (!server->receiveOne() || !isAccepted) return false;
 	if (options.news) {
 		newsFid = server->newFid();
 		server->send(together(walk(root.fid, newsFid, "/changes")),
-				[&](Responses& responses) { options.news = !responses[0].error(); });
+				[&](Responses& responses) { options.news = !responses[0].error(); }, {Purpose::Recovery});
 		if (!server->receiveOne()) return false;
 		if (options.news) listen();
 	}
 	server->send(together(getAttrAndWatch(root.fid)),
-			[&](Responses& responses) { isAccepted = readAttributes(responses[0], root, changeCount); });
+			[&](Responses& responses) { isAccepted = readAttributes(responses[0], root, changeCount); },
+			{Purpose::Recovery});
 	return server->receiveOne() && isAccepted;
+}
+
+/// The same for a new connection to a server that has to be able to do the same, and with the same fids. Returns what
+/// is wrong, or an empty string.
+std::string attachAgain(char const* user, char const* tree) {
+	std::string const wanted = options.news ? "9P2000.L+ordered+changes"
+		: options.ordered ? "9P2000.L+ordered" : "9P2000.L";
+	auto const answer = negotiate(wanted.c_str());
+	if (answer.empty()) return "the server does not answer";
+	if (answer != wanted) return "the server can not do '" + wanted + "' any more";
+
+	std::string problem;
+	bool isAnswered = true;
+	auto const ask = [&](Request request, char const* what) {
+		if (!isAnswered || !problem.empty()) return Response{};
+		Response answered;
+		server->send(together(std::move(request)), [&](Responses& responses) { answered = std::move(responses[0]); },
+				{Purpose::Recovery});
+		isAnswered = server->receiveOne();
+		if (!isAnswered) {
+			problem = "the server does not answer";
+		} else if (int const error = answered.error()) {
+			problem = std::string{what} + ": " + strerror(error);
+		}
+		return answered;
+	};
+	ask(std::move(Request{Attach}.add(root.fid).add(NoFid).add(user).add(tree).add(NoFid)),
+		"the server refuses the user or the tree");
+	if (options.news) ask(walk(root.fid, newsFid, "/changes"), "the server tells no changes");
+	auto found = ask(getAttrAndWatch(root.fid), "can not look at the tree");
+	if (!problem.empty()) return problem;
+
+	Attributes attributes;
+	if (!readAttributes(found, attributes)) return "the server sent invalid attributes";
+	std::lock_guard lock{state};
+	if (attributes.st_ino != root.attributes.st_ino) {  // Such as the directory below a disk that is not mounted yet
+		return "the server has another directory there now";
+	}
+	root.attributes = attributes;
+	root.isWatched = attributes.isWatched;
+	return {};
+}
+
+struct Settings {
+	tls_settings tls{};
+	remote       from{};
+	std::string  user;
+	char const*  port{"5640"};
+	bool allowOther{false};
+	bool foreground{false};
+	bool debug{false};
+};
+
+/// Make a new connection. Returns 0 or -1, as the functions of the helper do.
+int connectTo(Settings const& settings, error* e) {
+	int const fd = net_connect(settings.from.host, settings.port, e);
+	if (fd < 0) return -1;
+	SSL* const ssl = tls_connect(fd, &settings.tls, e);
+	if (!ssl || net_ready(fd, e) != 0) {
+		if (ssl) SSL_free(ssl);
+		close(fd);
+		return -1;
+	}
+	SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+	SSL_clear_mode(ssl, SSL_MODE_AUTO_RETRY);
+	SSL_set_read_ahead(ssl, 1);
+	SSL_set_default_read_buffer_len(ssl, 256 * 1024);
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+	server->use(ssl, fd);
+	return 0;
+}
+
+/// Take responses, and connect again whenever the connection ends.
+void receive(Settings const& settings) {
+	std::minstd_rand random{std::random_device{}()};
+	while (true) {
+		server->receive();
+		server->lose();
+		if (options.reconnect == 0) {
+			report("the connection was lost", LOG_ERR);
+			server->failAll();
+			fuse_session_exit(session);
+			return;
+		}
+		report("the connection was lost: connecting again");
+		std::string last;
+		for (double pause = 0.1;; pause = std::min(pause * 2, 10.0)) {
+			error e{};
+			std::string problem = connectTo(settings, &e) != 0 ? e.text
+				: attachAgain(settings.user.c_str(), settings.from.path);
+			if (problem.empty()) break;
+			server->lose();
+			if (problem != last) report(problem);  // Not again and again
+			last = problem;
+			// All clients of a server that was started again should not come at the same moment
+			std::this_thread::sleep_for(seconds(pause * std::uniform_real_distribution{0.5, 1.5}(random)));
+		}
+		std::lock_guard lock{state};
+		server->beginRecovery();
+		recoverNodes(planRecovery());
+	}
+}
+
+/// While the server is away, somebody has to look after the programs that wait.
+[[noreturn]] void supervise() {
+	std::unique_lock lock{state};
+	while (true) {
+		trouble.wait(lock, [] { return server->isParked() || Question::isAnyInterrupted(); });
+		server->giveUp();
+		if (server->isSilent(std::chrono::seconds{2})) Question::answerKilled();
+		trouble.wait_for(lock, std::chrono::milliseconds{500});
+	}
 }
 
 /// As fuse_session_loop does, but looks for responses of the server before it sleeps.
@@ -1708,6 +2505,8 @@ constexpr char Help[] =
 	"  port=<number>      default 5640\n"
 	"  uname=<user>       user on the server (default: the one in the certificate)\n"
 	"  allow_other        let everyone on this computer use the mount\n"
+	"  reconnect=<s>      how long programs wait for a lost server before they get\n"
+	"                     errors (default 300), 0 to end the mount instead\n"
 	"  sync-on-close      have the server put a file on its disk when it is closed\n"
 	"Others are ro, nodev, nosuid, noexec and noatime. Defaults: nodev,nosuid\n"
 	"\n"
@@ -1718,21 +2517,12 @@ constexpr char Help[] =
 	"      --foreground   do not go to the background\n"
 	"      --help, --version\n";
 
-struct Settings {
-	tls_settings tls{};
-	char const* user{nullptr};
-	char const* port{"5640"};
-	bool allowOther{false};
-	bool foreground{false};
-	bool debug{false};
-};
-
 constexpr helper_option KnownOptions[] = {
 	{"cert", 1}, {"key", 1}, {"ca", 1}, {"servername", 1}, {"port", 1}, {"uname", 1},
 	{"allow_other", 0}, {"allow-other", 0}, {"foreground", 0}, {"debug", 0}, {"sync-on-close", 0},
 	{"no-batch", 0}, {"no-prefetch", 0}, {"no-write-behind", 0}, {"no-known-names", 0}, {"no-open-ahead", 0},
 	{"no-server-checks", 0}, {"no-ordered", 0}, {"no-news", 0},
-	{"spin", 1}, {"window", 1}, {"timeout", 1}, {"remember", 1}, {"silence", 1}, {"kernel-time", 1},
+	{"reconnect", 1}, {"spin", 1}, {"window", 1}, {"timeout", 1}, {"remember", 1}, {"silence", 1}, {"kernel-time", 1},
 	{nullptr, 0}
 };
 
@@ -1782,6 +2572,7 @@ int setOption(void* context, char const* text, char const* value, error* e) {
 	else if (name == "no-server-checks") options.serverChecks = false;
 	else if (name == "no-ordered") options.ordered = false;
 	else if (name == "no-news") options.news = false;
+	else if (name == "reconnect") return setNumber(options.reconnect, text, value, 7 * 86400, e);
 	else if (name == "spin") return setNumber(options.spin, text, value, 1'000'000, e);
 	else if (name == "window") return setNumber(options.window, text, value, 64, e);
 	else if (name == "timeout") return setSeconds(options.timeout, name, value, e);
@@ -1838,54 +2629,36 @@ int main(int argc, char** argv) {
 	auto& tls = settings.tls;
 	if (!tls.certificate || !tls.key) return fail("the options cert= and key= are needed");
 
-	remote from{};
-	if (remote_parse(config.source, &from, &e) != 0) return fail(e.text);
-	char const* user = settings.user;
-	char certified[256];
-	if (!user) {
+	auto const& from = settings.from;
+	if (remote_parse(config.source, &settings.from, &e) != 0) return fail(e.text);
+	if (settings.user.empty()) {
+		char certified[256];
 		if (tls_user_of(tls.certificate, certified, sizeof(certified), &e) != 0) return fail(e.text);
-		user = certified;
+		settings.user = certified;
 	}
 	if (!tls.server_name) tls.server_name = from.host;
 
+	// They are read again for each connection, and in the background the current directory is another one
+	std::array<std::string, 3> paths;
+	char const** const files[] = {&tls.certificate, &tls.key, &tls.authorities};
+	for (size_t i = 0; i < paths.size(); ++i) {
+		if (!*files[i]) continue;
+		std::error_code failure;
+		paths[i] = std::filesystem::absolute(*files[i], failure);
+		if (failure) return fail("can not find the current directory");
+		*files[i] = paths[i].c_str();
+	}
+
 	signal(SIGPIPE, SIG_IGN);
-	int const fd = net_connect(from.host, settings.port, &e);
-	if (fd < 0) return fail(e.text);
-	SSL* const ssl = tls_connect(fd, &tls, &e);
-	if (!ssl || net_ready(fd, &e) != 0) return fail(e.text);
-	SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-	SSL_clear_mode(ssl, SSL_MODE_AUTO_RETRY);
-	SSL_set_read_ahead(ssl, 1);
-	SSL_set_default_read_buffer_len(ssl, 256 * 1024);
-	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-	server = new Connection{ssl, fd};
-	if (!attach(user, from.path)) return fail("the server refuses the user or the tree");
+	openlog(Program, LOG_PID, LOG_DAEMON);
+	server = new Connection;
+	server->whenAnswered = deleteForgotten;
+	if (connectTo(settings, &e) != 0) return fail(e.text);
+	if (!attach(settings.user.c_str(), from.path)) return fail("the server refuses the user or the tree");
 	if (config.fake) return 0;
 	nodes[root.attributes.st_ino] = &root;
 
-	fuse_lowlevel_ops operations{};
-	operations.init = init;
-	operations.lookup = lookup;
-	operations.forget = forget;
-	operations.forget_multi = forgetMulti;
-	operations.getattr = getattr;
-	operations.setattr = setattr;
-	operations.open = open;
-	operations.read = readFile;
-	operations.write = writeFile;
-	operations.flush = flush;
-	operations.fsync = fsync;
-	operations.release = release;
-	operations.create = create;
-	operations.mkdir = mkdir;
-	operations.unlink = unlink;
-	operations.rmdir = rmdir;
-	operations.rename = rename;
-	operations.opendir = opendir;
-	operations.readdir = readdir;
-	operations.readdirplus = readdirplus;
-	operations.releasedir = releasedir;
-
+	auto const operations = allOperations();
 	auto fuseOptions = mountOptions(config, settings);
 	char dash[] = "-o";
 	char* arguments[] = {argv[0], dash, fuseOptions.data(), nullptr};
@@ -1893,13 +2666,11 @@ int main(int argc, char** argv) {
 	session = fuse_session_new(&fuseArguments, &operations, sizeof(operations), nullptr);
 	if (!session || fuse_session_mount(session, config.target) != 0) return fail("can not mount");
 	fuse_daemonize(settings.foreground);
-	std::thread receiver{[] {
-		server->receive();
-		fuse_session_exit(session);
-	}};
-	receiver.detach();
+	std::thread{receive, std::cref(settings)}.detach();
+	std::thread{supervise}.detach();
 	if (options.news) std::thread{keepInTouch}.detach();
 	int const result = serve();
+	std::lock_guard lock{state};  // Nobody may answer any more
 	fuse_session_unmount(session);
 	_exit(result ? 1 : 0);
 }

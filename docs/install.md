@@ -63,8 +63,9 @@ There are two ways to mount, with the same options:
 | Who can mount | Any user | root |
 | Many small files | [Quick](nfs-comparison.md#a-client-that-does-not-wait) | One round trip after the other |
 | Changes by others | Seen within a second | Seen at once, or never with `cache=loose` |
-| Symbolic links, locks | No | Yes |
-| After a lost connection | The mount ends | Every operation fails until you mount again |
+| Symbolic links | Yes | Yes |
+| Locks, hard links, free space (`df`) | No | Yes |
+| After a lost connection | It [connects again](../client/README.md#a-lost-connection), and programs wait | Every operation fails until you mount again |
 
 ```shell
 mount.9pfuse files.example.org:/home ~/files -o cert=alice.crt,key=alice.key,ca=servers-ca.crt

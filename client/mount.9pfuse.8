@@ -31,6 +31,24 @@ With others it works, but more slowly.
 .PP
 What the server tells about changes by others is seen within a second.
 To open a file always asks the server, so whoever opens a file after somebody else has closed it sees the new content.
+.SS Lost connections
+When the server is restarted or the network fails,
+.B mount.9pfuse
+connects again, and programs wait until then.
+They go on with the files that they have open, except with those that somebody else has removed, renamed or replaced
+meanwhile:
+these give the error
+.BR ESTALE .
+.PP
+A server that has crashed may have lost what was not on its disk yet.
+So after a new connection
+.BR fsync (2)
+fails once with
+.B EIO
+for a file that was written less than 60 seconds before, and not synced since.
+.PP
+Messages about this go to
+.BR syslog (3).
 .SH OPTIONS
 All of these go in the comma-separated list of
 .BR \-o ,
@@ -83,6 +101,13 @@ and
 .B nosuid
 are defaults.
 .TP
+.BI reconnect= seconds
+How long programs wait for a server that is away before they get the error
+.BR EIO ,
+by default 300.
+After that it still tries to connect.
+0 ends the mount when the connection is lost.
+.TP
 .BI remember= seconds
 How long to remember what the server watches for changes, by default 60.
 .TP
@@ -130,10 +155,19 @@ mount.9pfuse files.example.org:/home ~/files \e
 fusermount3 -u ~/files
 .fi
 .SH LIMITS
-These are not supported yet: symbolic links, hard links, locks, extended attributes and
+These are not supported yet: hard links, locks, extended attributes and
 .BR statfs (2).
 .PP
-The mount ends when the connection is lost, and it does not connect again.
+If the connection is lost before the server has answered,
+.BR mkdir (2),
+.BR symlink (2)
+and
+.BR open (2)
+with
+.B O_EXCL
+may report
+.B EEXIST
+although this client has made the file.
 .SH SEE ALSO
 .BR mount.9ps (8),
 .BR apsiod (8),
