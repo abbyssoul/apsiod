@@ -905,6 +905,7 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
     def setUp(self):
         super().setUp()
         self.starts = 0
+        self.relays = []
         self.daemon = self.start(self.tls_settings())
 
     def restart(self):
@@ -915,6 +916,7 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
 
     def relay(self, *options):
         relay = Relay(self.port)
+        self.relays.append(relay)
         self.addCleanup(relay.close)
         self.mount_from(relay.port, options=options)
         return relay
@@ -1232,7 +1234,10 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         self.mount_from(self.port, "others")
         self.others = self.mount
         relay = self.relay()
-        put(self.here("file"), b"12345")
+        with open(self.here("file"), "wb") as file:
+            file.write(b"12345")
+            file.flush()
+            os.fsync(file.fileno())  # Otherwise the next one fails if the connection is lost: it may not be on the disk
         time.sleep(REMEMBERED)
         return relay
 
@@ -1271,18 +1276,25 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
                     fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     say("got it")
                 """, self.here("file"))
-            time.sleep(1)
-            self.assertIsNone(other.poll(), "neither an error, nor the lock")
-            relay.cut(last=False)
             self.assertEqual("got it\n", other.communicate(timeout=10)[0])
+            relay.cut(last=False)
 
     def test_lost_lock(self):
-        """Somebody else was faster. What the program writes now would damage the work of the other one."""
-        relay = self.locked_file()
+        """Somebody else had the lock. What the program writes now would damage the work of the other one."""
+        for is_released in (False, True):  # Nobody would notice the second one if the server did not tell
+            with self.subTest(is_released=is_released):
+                self.lose_lock(is_released)
+
+    def lose_lock(self, is_released):
+        relay = self.relays[-1] if self.relays else self.locked_file()
+        put(self.here("file"), b"12345")
+        time.sleep(REMEMBERED)
         with open(self.here("file"), "r+b", buffering=0) as file, open(self.here("file"), "rb", buffering=0) as reader:
             fcntl.lockf(file, NOW)
             relay.refuses.set()
             relay.cut()
+            self.kill(self.daemon)
+            self.restart()  # Otherwise the server would keep the lock
             writer = self.program("""
                 say("go")
                 with open(sys.argv[1], "r+b", buffering=0) as file:
@@ -1297,6 +1309,8 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
                     input()
                 """, f"{self.others}/file")
             self.assertEqual("locked\n", other.stdout.readline())
+            if is_released:
+                other.communicate("\n", timeout=10)
             relay.refuses.clear()
             self.assertEqual("written\n", writer.communicate(timeout=20)[0])
             for action in (lambda: (file.write(b"mine"), os.fsync(file.fileno())), lambda: fcntl.lockf(file, NOW)):
@@ -1305,7 +1319,8 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
                 self.assertEqual(errno.ESTALE, raised.exception.errno)
             self.assertEqual(b"xTHER", reader.read(10))
             self.assertEqual(b"xTHER", get(self.there("file")))
-            other.communicate("\n", timeout=10)
+            if not is_released:
+                other.communicate("\n", timeout=10)
             fcntl.lockf(file, fcntl.LOCK_UN)
             try:
                 file.close()
@@ -1315,6 +1330,111 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
             fcntl.lockf(file, NOW)
             file.write(b"mine")
         self.assertEqual(b"mineR", get(self.there("file")))
+
+    def wait_until_free(self, how="lockf", seconds=8):
+        """Much less than the time for which the server keeps locks."""
+        end = time.monotonic() + seconds
+        while not self.is_free_there(how):
+            self.assertLess(time.monotonic(), end, "the server still has a lock")
+            time.sleep(0.1)
+
+    def test_locks_are_kept(self):
+        """Nobody else gets a lock while its owner is away."""
+        relay = self.locked_file()
+        for how in ("lockf", "flock"):
+            with self.subTest(how), open(self.here("file"), "r+b", buffering=0) as file:
+                lock = getattr(fcntl, how)
+                lock(file, NOW)
+                relay.refuses.set()
+                relay.cut()
+                other = self.program(f"""
+                    with open(sys.argv[1], "r+b", buffering=0) as file:
+                        fcntl.{how}(file, fcntl.LOCK_EX)
+                        say(file.read().decode())
+                    """, f"{self.others}/file")
+                time.sleep(2)
+                self.assertIsNone(other.poll())
+                relay.refuses.clear()
+                file.write(b"mine!")
+                os.fsync(file.fileno())
+                self.assertIsNone(other.poll())
+                lock(file, fcntl.LOCK_UN)
+                self.assertEqual("mine!\n", other.communicate(timeout=10)[0])
+
+    def test_locks_outlive_the_server(self):
+        relay = self.locked_file()
+        with open(self.here("file"), "r+b", buffering=0) as file:
+            fcntl.lockf(file, NOW)
+            time.sleep(28)  # The client has nothing to do, but it stays in touch
+            for _ in range(2):
+                self.kill(self.daemon)
+                self.restart()
+                file.write(b"a")
+                os.fsync(file.fileno())
+                self.assertFalse(self.is_free_there("lockf"))
+            fcntl.lockf(file, fcntl.LOCK_UN)
+            self.wait_until_free()
+        self.assertGreater(relay.count, 2)
+
+    def test_files_closed_while_disconnected(self):
+        """The server keeps the locks, but not for longer than the client needs them."""
+        relay = self.locked_file()
+        for how, end in (("lockf", "file.close()"), ("flock", "file.close()"), ("flock", "os._exit(0)"),
+                         ("lockf", "os._exit(0)"), ("lockf", "fcntl.lockf(file, fcntl.LOCK_UN)")):
+            with self.subTest(how, end=end):
+                holder = self.program(f"""
+                    file = open(sys.argv[1], "r+b", buffering=0)
+                    fcntl.{how}(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    say("locked")
+                    input()
+                    {end}
+                    """, self.here("file"))
+                self.assertEqual("locked\n", holder.stdout.readline())
+                relay.refuses.set()
+                relay.cut()
+                holder.stdin.write("\n")
+                holder.stdin.flush()
+                time.sleep(1)
+                self.assertFalse(self.is_free_there(how))
+                relay.refuses.clear()
+                self.wait_until_free(how)
+                self.assertEqual("", holder.communicate(timeout=10)[0])
+
+    def test_lost_answers_about_locks(self):
+        """The server has released or weakened the lock, but the client does not know."""
+        relay = self.locked_file()
+        for is_restarted in (False, True):
+            for what in ("LOCK_UN", "LOCK_SH"):
+                with self.subTest(what, is_restarted=is_restarted):
+                    holder = self.program(f"""
+                        file = open(sys.argv[1], "r+b", buffering=0)
+                        fcntl.lockf(file, fcntl.LOCK_EX)
+                        say("locked")
+                        input()
+                        fcntl.lockf(file, fcntl.{what})
+                        say("changed")
+                        input()
+                        say(os.pread(file.fileno(), 1, 0))
+                        """, self.here("file"))
+                    self.assertEqual("locked\n", holder.stdout.readline())
+                    time.sleep(REMEMBERED)
+                    relay.refuses.set()
+                    relay.loses.set()
+                    holder.stdin.write("\n")
+                    holder.stdin.flush()
+                    time.sleep(1)
+                    relay.cut()
+                    if is_restarted:
+                        self.kill(self.daemon)
+                        self.restart()
+                    # Somebody else shares it meanwhile
+                    with open(f"{self.others}/file", "rb") as other:
+                        fcntl.lockf(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    relay.refuses.clear()
+                    self.assertEqual("changed\n", holder.stdout.readline())
+                    self.assertEqual(what == "LOCK_UN", self.is_free_there("lockf"))
+                    self.assertNotIn("Error", holder.communicate("\n", timeout=10)[0])
+                    self.wait_until_free()
 
     def test_counting_goes_on(self):
         """Nobody else takes the lock, so nothing is lost if the connection is cut again and again."""

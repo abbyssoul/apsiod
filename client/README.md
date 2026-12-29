@@ -119,14 +119,18 @@ often, up to every 10 seconds. Programs wait meanwhile, and then go on. The log 
 - **After 300 seconds**, or `reconnect=S`, programs get `EIO`. The client goes on trying, and all is well again when the
   server is back. With `reconnect=0` the mount ends when the connection is lost.
 - **Programs that wait can be ended**, by `Ctrl+C` too. A signal that a program handles itself has to wait.
-- **Locks are taken again**, before anything else is sent. If somebody else has the lock by then, the file is closed for
-  the program that had it: everything it does with it gives `ESTALE`, also writes that were on their way. It has to open
-  the file again. The log has a line about it.
+- **Locks are kept.** The server gives them to nobody else for 30 seconds after it has noticed that the connection ended,
+  and then back to this client, see [libapsio](https://github.com/abbyssoul/libapsio/blob/master/docs/kept-locks.md).
+  They also outlive a restart of the server, if the client was connected until less than 25 seconds before it is back and
+  nobody was faster.
+- **A lost lock is noticed.** If somebody else can have had it meanwhile, the file is closed for the program that had it:
+  everything it does with it gives `ESTALE`, also writes that were on their way. It has to open the file again. The log
+  has a line about it.
 
-Known limits: the server releases locks when it notices that a connection has ended, and does not keep them for the
-client to come back. If somebody else takes a lock and also releases it before this client is there again, nobody
-notices. After a mere failure of the network, the server keeps the locks for up to about two minutes, until it gives up
-the old connection. The client recognizes those as its own.
+Known limits: if this client never comes back, others wait for its locks until those 30 seconds are over. After a failure
+of the network, the server first needs up to about two minutes to notice. A lock can count as lost although nobody had it,
+such as when the client was away for longer. Other servers, and libapsio before December 2026, do not keep locks: with
+them, nobody notices if somebody else takes a lock and also releases it before this client is there again.
 
 `mkdir`, `symlink`, and creating a file that must not exist yet can report `EEXIST` although it was this client that
 made it, if the connection was lost before the answer came. And a write that the server had begun when the

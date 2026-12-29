@@ -322,12 +322,24 @@ public:
 	/// Whether the server has not said anything for so long
 	bool isSilent(Clock::duration time) const { return _isParked || Clock::now() > _heardAt.load() + time; }
 
+	/// Since the computer was started. Unlike the usual clock, it also counts the time while the computer sleeps.
+	static std::chrono::nanoseconds sinceStart() {
+		timespec time{};
+		clock_gettime(CLOCK_BOOTTIME, &time);
+		return std::chrono::seconds{time.tv_sec} + std::chrono::nanoseconds{time.tv_nsec};
+	}
+	/// When the server certainly was there on the earlier connection, by sinceStart()
+	std::chrono::nanoseconds lastSeen() const { return _lastSeen; }
+
 	/// The connection has ended. Requests are kept from now on.
 	void lose() {
 		std::vector<std::shared_ptr<Batch>> dropped;
 		{
 			std::scoped_lock lock{_receiving, state, _sslMutex};
-			if (!_isParked) _parkedAt = Clock::now();
+			if (!_isParked) {
+				_parkedAt = Clock::now();
+				_lastSeen = _seen;
+			}
 			_isParked = _isAgain = true;
 			_isConnected = false;
 			if (_ssl) SSL_free(std::exchange(_ssl, nullptr));
@@ -448,6 +460,7 @@ public:
 		auto const found = _waiting.find(tag);
 		if (found == _waiting.end()) return false;
 		auto [batch, index] = found->second;
+		_seen = std::max(_seen, batch->asked);  // Not now: the answer may have been on its way for long
 		_waiting.erase(found);
 		_freeTags.push_back(tag);
 		complete(batch, index, Response{static_cast<uint8_t>(head[4]), std::move(body)});
@@ -489,6 +502,7 @@ private:
 		size_t               received{0};
 		Done                 done;
 		Clock::time_point    sent;
+		std::chrono::nanoseconds asked{sinceStart()};
 		Sending              sending;
 		uint64_t             number{0};
 		bool                 isSent{false};      ///< The server may have done it
@@ -683,6 +697,8 @@ private:
 	bool                 _isAgain{false};
 	Clock::time_point    _parkedAt{};
 	std::atomic<Clock::time_point> _heardAt{Clock::now()};
+	std::chrono::nanoseconds _seen{0};      ///< When the latest request was sent that has an answer, by sinceStart()
+	std::chrono::nanoseconds _lastSeen{0};  ///< The same, when the connection was lost
 	uint64_t             _lastNumber{0};
 	std::map<uint64_t, std::shared_ptr<Batch>> _unanswered;  ///< In the order in which they were sent
 	std::recursive_mutex _receiving;     ///< Of the thread that takes responses. Locked before 'state'
@@ -929,6 +945,7 @@ struct HeldLock {
 	uint32_t   process;
 	uint64_t   id{0};              ///< Changes when the range does
 	bool       isWanting{false};   ///< Not taken again yet, as the server still has it for the old connection
+	std::chrono::nanoseconds sureUntil{0};  ///< If it is wanting: this client certainly had it then
 };
 
 /// Where a file is
@@ -1217,9 +1234,13 @@ void listen() {
 /// As long as something is remembered, make sure that the server is still there.
 [[noreturn]] void keepInTouch() {
 	while (true) {
-		std::this_thread::sleep_for(seconds(options.silence / 2));
+		std::this_thread::sleep_for(seconds(std::min(options.silence / 2, 10.0)));
 		std::lock_guard lock{state};
 		if (Clock::now() < rememberedUntil) probe();
+		// To know later that the server was there until a moment ago, see reclaimFlags()
+		bool const hasLocks = std::any_of(openFiles.begin(), openFiles.end(),
+				[](OpenFile const* file) { return !file->node->locks.empty(); });
+		if (hasLocks && !server->isParked()) server->send(together(getAttr(root.fid)), [](Responses&) {});
 	}
 }
 
@@ -1367,10 +1388,14 @@ void replyMissing(Question const& request, double time) {
 }
 
 void forgetLocks(OpenFile const& file);
+bool releaseAnyLock(OpenFile* file, std::function<void()> done);
 
 void closeFile(OpenFile* file) {
 	onceWritten(*file->node, [=] {
-		server->clunk(file->fid);  // The server releases its locks
+		// The server would do that with the clunk. But that gets lost with a connection, and then it keeps the locks
+		auto const goOn = [=] { closeFile(file); };
+		if (releaseAnyLock(file, goOn)) return;
+		server->clunk(file->fid);
 		forgetLocks(*file);
 		openFiles.erase(file);
 		delete file;
@@ -2285,7 +2310,11 @@ enum class LockType : uint8_t { Shared, Exclusive, None };
 enum class LockStatus : uint8_t { Success, Blocked, Failed, Grace };
 
 constexpr uint64_t LastOffset = std::numeric_limits<int64_t>::max();  ///< Of a range up to the end of any file
-constexpr uint32_t Reclaim = 2;  ///< Says that the client had the lock before. libapsio does not look at it yet
+// Flags for locks, see libapsio's docs/kept-locks.md. Other servers ignore them
+constexpr uint32_t Reclaim = 2;  ///< The client had the lock on an earlier connection
+constexpr uint32_t Keep = 4;     ///< Do not release the lock at once if the connection ends
+constexpr uint32_t Recent = 8;   ///< The client has heard from the server a short time ago
+constexpr std::chrono::seconds RecentTime{25};  ///< Less than the 30 seconds that locks are kept
 constexpr auto LockPause = std::chrono::milliseconds{5};  ///< The first one, and then twice as long up to the last
 constexpr auto MaxLockPause = std::chrono::milliseconds{250};
 
@@ -2332,10 +2361,14 @@ Request& addLock(Request& request, HeldLock const& lock) {
 }
 Request askLock(HeldLock const& lock, LockType type, uint32_t flags = 0) {
 	Request request{Lock};
-	request.add(lock.file->fid).add(static_cast<uint8_t>(type)).add(flags);
+	request.add(lock.file->fid).add(static_cast<uint8_t>(type)).add(flags | Keep);
 	return std::move(addLock(request, lock));
 }
 LockType typeOf(HeldLock const& lock) { return lock.isExclusive ? LockType::Exclusive : LockType::Shared; }
+Request askAgain(HeldLock const& lock) {
+	bool const isRecent = server->sinceStart() - lock.sureUntil < RecentTime;
+	return askLock(lock, typeOf(lock), Reclaim | (isRecent ? Recent : 0U));
+}
 Request askWhoLocks(HeldLock const& lock) {
 	Request request{GetLock};
 	request.add(lock.file->fid).add(static_cast<uint8_t>(typeOf(lock)));
@@ -2404,6 +2437,22 @@ void addHeldLock(Node& node, HeldLock lock) {
 	node.locks.push_back(lock);
 }
 
+/// An owner is about to share a range that it may have for itself now.
+void weakenLocks(Node& node, HeldLock const& shared) {
+	std::vector<HeldLock> strong;
+	for (auto const& held : node.locks) {
+		if (held.owner == shared.owner && held.isExclusive && held.first <= shared.last && shared.first <= held.last) {
+			strong.push_back(held);
+		}
+	}
+	for (auto held : strong) {
+		held.first = std::max(held.first, shared.first);
+		held.last = std::min(held.last, shared.last);
+		held.isExclusive = false;
+		addHeldLock(node, held);
+	}
+}
+
 /// The file is closed, or the server has closed it.
 void forgetLocks(OpenFile const& file) {
 	auto& locks = file.node->locks;
@@ -2441,16 +2490,23 @@ void releaseLock(OpenFile* file, HeldLock range, std::function<void(int)> done) 
 			return;
 		}
 		range.process = held->process;  // The kernel does not tell it now, and to the server it is a part of the owner
+		// Now, not after the answer: if that is lost, the lock must not be taken again
+		removeLocks(*file->node, range.owner, range.first, range.last);
 		server->send(together(askLock(range, LockType::None)), [=](Responses& responses) {
 			int error = responses[0].error();
 			if (!error && responses[0].get<uint8_t>() != 0) error = ENOLCK;
-			if (auto* const same = findOpen(file, number)) {
-				if (!error) removeLocks(*same->node, range.owner, range.first, range.last);
-				retrySoon(*same->node);
-			}
+			if (auto* const same = findOpen(file, number)) retrySoon(*same->node);
 			done(error);
 		});
 	});
+}
+/// Release a lock that was taken through this file. False if there is none.
+bool releaseAnyLock(OpenFile* file, std::function<void()> done) {
+	auto const& locks = file->node->locks;
+	auto const found = std::find_if(locks.begin(), locks.end(), [&](auto const& held) { return held.file == file; });
+	if (found == locks.end()) return false;
+	releaseLock(file, *found, [=](int) { done(); });
+	return true;
 }
 /// A process has closed the file somewhere, and loses all its locks of it, whatever else it has open.
 void releaseLocksOf(OpenFile& file, LockOwner owner, std::function<void()> done) {
@@ -2504,6 +2560,8 @@ void askForLock(LockWait const& wait) {
 		wait.isPatient ? waitForLock(wait) : void(fuse_reply_err(wait.request, EAGAIN));
 		return;
 	}
+	// It is the weaker one that has to be taken again if the answer is lost
+	if (!wait.wanted.isExclusive) weakenLocks(*file->node, wait.wanted);
 	server->send(together(askLock(wait.wanted, typeOf(wait.wanted)), getAttrAndWatch(file->node->fid)),
 			[=, since = changeCount](Responses& responses) {
 		auto* const same = findOpen(file, wait.file);
@@ -2639,7 +2697,9 @@ std::vector<uint64_t> askForLocksAgain(OpenFile const& file, std::vector<Request
 	std::vector<uint64_t> result;
 	for (auto& held : file.node->locks) {
 		if (held.file != &file) continue;
-		requests.push_back(askLock(held, typeOf(held), Reclaim));
+		// If it is still wanting since an earlier loss, somebody may have had it meanwhile
+		if (!held.isWanting) held.sureUntil = server->lastSeen();
+		requests.push_back(askAgain(held));
 		requests.push_back(askWhoLocks(held));
 		held.isWanting = true;
 		result.push_back(held.id);
@@ -2655,7 +2715,7 @@ void askForWantingLocks() {
 		for (auto const& held : locks) {
 			if (held.file != file || !held.isWanting) continue;
 			++wantingLocks;
-			server->send(together(askLock(held, typeOf(held), Reclaim), askWhoLocks(held)),
+			server->send(together(askAgain(held), askWhoLocks(held)),
 					[file, number = file->number, id = held.id](Responses& responses) {
 				if (auto* const same = findOpen(file, number)) takeLockAgain(*same, id, responses[0], responses[1]);
 			});
@@ -3293,7 +3353,7 @@ int main(int argc, char** argv) {
 	std::thread{supervise}.detach();
 	std::thread{retryLocks}.detach();
 	std::thread{refreshLocked}.detach();
-	if (options.news) std::thread{keepInTouch}.detach();
+	std::thread{keepInTouch}.detach();
 	int const result = serve();
 	std::lock_guard lock{state};  // Nobody may answer any more
 	fuse_session_unmount(session);

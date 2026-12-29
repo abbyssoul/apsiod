@@ -63,7 +63,7 @@ There are two ways to mount, with the same options:
 | Who can mount | Any user | root |
 | Many small files | [Quick](nfs-comparison.md#a-client-that-does-not-wait) | One round trip after the other |
 | Changes by others | Seen within a second | Seen at once, or never with `cache=loose` |
-| Locks after a lost connection | [Taken again](../client/README.md#a-lost-connection) | Lost |
+| Locks after a lost connection | [Kept for 30 seconds](../client/README.md#a-lost-connection) | Lost |
 | After a lost connection | It [connects again](../client/README.md#a-lost-connection), and programs wait | Every operation fails until you mount again |
 
 ```shell
