@@ -60,7 +60,12 @@ Tests, with an apsiod of the same machine:
 
 ```shell
 make test-client
+make test-client CLIENT_SANITIZE=thread CLIENT_TESTS=ConnectionTest
+OPTIONS=--no-news make test-client
 ```
+
+A report of a sanitizer fails the tests. CI runs all of them on each push, also with AddressSanitizer and ThreadSanitizer,
+without news, without writing behind, and as with other servers.
 
 ## Rules between client and server
 

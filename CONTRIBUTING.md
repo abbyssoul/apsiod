@@ -25,6 +25,8 @@ For fixes it is natural that existing test coverage was not sufficient to vet it
 * `make test` runs the unit tests: the configuration file.
 * `make test-integration` runs the daemon with clients over TLS and Unix sockets. Add tests of its behaviour to
   [test_apsiod.py](test/integration/test_apsiod.py). It needs Python 3.9 and the `openssl` command.
+* `make test-client` runs `mount.9pfuse` with a daemon, see its [README](client/README.md). It needs `/dev/fuse`,
+  `fusermount3` and `ss`, but not root.
 * Real mounts need root. [9p-serial](https://github.com/abbyssoul/9p-serial) has a script that runs a command as root in
   a virtual machine, with `mount.9ps` installed:
 

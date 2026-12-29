@@ -42,6 +42,11 @@ add_executable(mount.9pfuse mount_9pfuse.cpp)
 target_compile_definitions(mount.9pfuse PRIVATE APSIOD_VERSION="${PROJECT_VERSION}")
 target_compile_options(mount.9pfuse PRIVATE ${HARDENING} -Wno-old-style-cast -Wno-float-equal)
 target_link_libraries(mount.9pfuse PRIVATE mount_helper ${FUSE_LIBRARY} Threads::Threads -Wl,-z,relro,-z,now)
+if(APSIOD_CLIENT_SANITIZE)
+  target_compile_options(mount.9pfuse PRIVATE
+    -fsanitize=${APSIOD_CLIENT_SANITIZE} -fno-sanitize-recover=undefined -g -O1 -U_FORTIFY_SOURCE)
+  target_link_options(mount.9pfuse PRIVATE -fsanitize=${APSIOD_CLIENT_SANITIZE})
+endif()
 
 install(TARGETS mount.9ps mount.9pfuse RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR} COMPONENT client)
 install(FILES ${MOUNT_HELPER_DIR}/mount.9ps.8 mount.9pfuse.8 DESTINATION ${CMAKE_INSTALL_MANDIR}/man8 COMPONENT client)

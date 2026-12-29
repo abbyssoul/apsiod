@@ -19,6 +19,7 @@ option(SANITIZE "Enable 'sanitize' compiler flag" OFF)
 option(PROFILE "Enable profile information" OFF)
 option(APSIOD_BUILD_TESTS "Build unit tests (requires GTest)" ON)
 option(APSIOD_BUILD_CLIENT "Build mount.9pfuse and mount.9ps (requires libfuse 3.17 and 9p-serial)" OFF)
+set(APSIOD_CLIENT_SANITIZE "" CACHE STRING "Sanitizers for mount.9pfuse, as for -fsanitize, to test it")
 option(APSIOD_CLIENT_SYSTEM_FUSE "Use the libfuse of the system for mount.9pfuse" OFF)
 set(APSIOD_MOUNT_HELPER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/deps/9p-serial" CACHE PATH "Sources of 9p-serial")
 

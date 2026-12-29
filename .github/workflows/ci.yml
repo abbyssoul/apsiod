@@ -59,6 +59,54 @@ jobs:
           eval conan create . --build=missing --build="apsiod/*" "$SKIP_TESTS"
           -s build_type=${{ matrix.build_type }} -s compiler.cppstd=23
 
+  # Real mounts of mount.9pfuse
+  client:
+    name: Client ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: as usual }
+          - { name: with AddressSanitizer, sanitize: "address,undefined" }
+          - { name: with ThreadSanitizer, sanitize: thread }
+          - { name: without news, options: --no-news }
+          - { name: without writing behind, options: --no-write-behind --window=0 }
+          - { name: as with other servers, options: --no-ordered, tests: Fuse9pTest }
+    env:
+      CC: gcc
+      CXX: g++
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install conan==2.34.0 ninja==1.13.0
+      - run: conan profile detect --force
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3
+
+      - name: Cache Conan packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.conan2/p
+          key: conan-2.34-client-23-Release-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
+
+      - run: bash ci/export-deps.sh
+      - run: bash ci/fetch-mount-helper.sh
+      - run: ./configure
+      - name: Test
+        env:
+          OPTIONS: ${{ matrix.options }}
+        run: >
+          make test-client CONAN_FLAGS="$SKIP_TESTS" CLIENT_SANITIZE="${{ matrix.sanitize }}"
+          CLIENT_TESTS="-v ${{ matrix.tests }}"
+      - name: What the mounts have said
+        if: failure()
+        run: sudo journalctl -t mount.9pfuse -o short-precise --no-pager | tail -300
+
   # The daemon with real clients, and AddressSanitizer and UndefinedBehaviorSanitizer.
   integration:
     name: Integration tests with sanitizers

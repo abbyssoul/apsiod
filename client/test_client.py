@@ -20,6 +20,7 @@
 import contextlib
 import errno
 import fcntl
+import glob
 import os
 import random
 import re
@@ -30,6 +31,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -38,15 +40,36 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../test/integration"))
 
-# pylint: disable=wrong-import-position,unused-import
-import test_apsiod
-from test_apsiod import setUpModule, tearDownModule  # noqa: F401,E402
+# pylint: disable=wrong-import-position
+import test_apsiod  # noqa: E402
 
 FUSE9P = os.environ.get("FUSE9P", os.path.join(HERE, "../build/Release/bin/mount.9pfuse"))
 OPTIONS = os.environ.get("OPTIONS", "").split()
 HAS_NEWS = not {"--no-news", "--no-ordered"} & set(OPTIONS)
 # Seconds after which the client asks for names and attributes again, or has learned of a change
 REMEMBERED = 1.3 if HAS_NEWS else 3.3
+
+
+REPORTS = None
+
+
+def setUpModule():
+    """Nobody sees what a mount prints, so sanitizers write into files."""
+    global REPORTS
+    test_apsiod.setUpModule()
+    REPORTS = tempfile.mkdtemp(prefix="mount.9pfuse-reports-")
+    # The program ends with what it still remembers
+    for name, more in (("ASAN_OPTIONS", ":detect_leaks=0"), ("UBSAN_OPTIONS", ":print_stacktrace=1"),
+                       ("TSAN_OPTIONS", "")):
+        os.environ.setdefault(name, f"log_path={REPORTS}/report{more}")
+
+
+def tearDownModule():
+    test_apsiod.tearDownModule()
+    reports = [get(path).decode(errors="replace") for path in sorted(glob.glob(f"{REPORTS}/*"))]
+    shutil.rmtree(REPORTS)
+    if reports:
+        raise AssertionError(f"{len(reports)} reports of sanitizers\n" + "\n".join(reports)[:20000])
 
 
 def put(path, data):

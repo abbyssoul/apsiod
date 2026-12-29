@@ -10,6 +10,10 @@ COVERAGE_REPORT = coverage.info
 CPPCHECK ?= cppcheck
 CONAN_FLAGS ?=
 CPPSTD ?= 23
+# For mount.9pfuse alone, "address,undefined" or "thread"
+CLIENT_SANITIZE ?=
+# Such as ConnectionTest, all by default
+CLIENT_TESTS ?=
 OPTION_PREFIX = $(shell echo $(PROJECT) | tr a-z A-Z)
 
 ifdef CONAN_PROFILE
@@ -30,7 +34,8 @@ build-config:
 		-DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
 		-DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DCMAKE_INSTALL_PREFIX="$(PREFIX)" \
 		-DPROFILE=$(if $(profile),ON,OFF) -DCOVERAGE=$(if $(coverage),ON,OFF) \
-		-DSANITIZE=$(if $(sanitize),ON,OFF) -D$(OPTION_PREFIX)_BUILD_TESTS=ON
+		-DSANITIZE=$(if $(sanitize),ON,OFF) -D$(OPTION_PREFIX)_BUILD_TESTS=ON \
+		-DAPSIOD_CLIENT_SANITIZE="$(CLIENT_SANITIZE)"
 
 daemon: build-config
 	cmake --build $(BUILD_DIR) --target $(PROJECT) --parallel
@@ -46,13 +51,14 @@ test-integration: daemon
 	APSIOD=$(BUILD_DIR)/bin/$(PROJECT) python3 test/integration/test_apsiod.py
 
 # The clients, see client/README.md
-client: CONAN_FLAGS += -o "&:with_client=True"
+client: override CONAN_FLAGS += -o "&:with_client=True"
 client: build-config
 	cmake --build $(BUILD_DIR) --target mount.9pfuse mount.9ps --parallel
 
 test-client: client
 	cmake --build $(BUILD_DIR) --target $(PROJECT) --parallel
-	APSIOD=$(BUILD_DIR)/bin/$(PROJECT) FUSE9P=$(BUILD_DIR)/bin/mount.9pfuse python3 client/test_client.py
+	APSIOD=$(BUILD_DIR)/bin/$(PROJECT) FUSE9P=$(BUILD_DIR)/bin/mount.9pfuse \
+		python3 client/test_client.py $(CLIENT_TESTS)
 
 install: daemon
 	cmake --install $(BUILD_DIR)
