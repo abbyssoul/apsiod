@@ -31,6 +31,13 @@ With others it works, but more slowly.
 .PP
 What the server tells about changes by others is seen within a second.
 To open a file always asks the server, so whoever opens a file after somebody else has closed it sees the new content.
+.SS Locks
+Locks of
+.BR fcntl (2)
+and
+.BR flock (2)
+count for all clients of the server, but not for programs on the server itself.
+Both kinds are independent of each other.
 .SS Lost connections
 When the server is restarted or the network fails,
 .B mount.9pfuse
@@ -46,6 +53,11 @@ So after a new connection
 fails once with
 .B EIO
 for a file that was written less than 60 seconds before, and not synced since.
+.PP
+Locks are taken again.
+If somebody else has got one meanwhile, the program that had it gets
+.B ESTALE
+for this file, and has to open it again.
 .PP
 Messages about this go to
 .BR syslog (3).
@@ -155,8 +167,11 @@ mount.9pfuse files.example.org:/home ~/files \e
 fusermount3 -u ~/files
 .fi
 .SH LIMITS
-These are not supported yet: hard links, locks, extended attributes and
-.BR statfs (2).
+Extended attributes are not supported.
+.PP
+A mount can have 256 locks at a time.
+If another client takes a lock and also releases it while the connection is lost, the program that had the lock is not
+told.
 .PP
 If the connection is lost before the server has answered,
 .BR mkdir (2),

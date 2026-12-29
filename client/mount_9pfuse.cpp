@@ -32,7 +32,9 @@
 #include <sys/eventfd.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <syslog.h>
 #include <unistd.h>
@@ -46,6 +48,7 @@
 #include <random>
 #include <set>
 #include <cerrno>
+#include <cinttypes>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +56,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -111,8 +115,8 @@ using Clock = std::chrono::steady_clock;
 
 enum Type : uint8_t {
 	Statfs = 8, LOpen = 12, LCreate = 14, Symlink = 16, ReadLink = 22, GetAttr = 24, SetAttr = 26, ReadDir = 40,
-	FSync = 50, MkDir = 72, RenameAt = 74, UnlinkAt = 76, Version = 100, Attach = 104, Walk = 110, Read = 116,
-	Write = 118, Clunk = 120
+	FSync = 50, Lock = 52, GetLock = 54, Link = 70, MkDir = 72, RenameAt = 74, UnlinkAt = 76, Version = 100,
+	Attach = 104, Walk = 110, Read = 116, Write = 118, Clunk = 120
 };
 constexpr uint8_t LError = 7;
 
@@ -227,6 +231,8 @@ public:
 	}
 	bool isShort() const { return _isShort; }
 
+	bool isRepeated{false};  ///< The request was sent before, on another connection
+
 private:
 	uint8_t _type{LError};
 	Buffer  _body;
@@ -244,6 +250,9 @@ std::recursive_mutex state;
 
 /// The supervisor has to look: the connection was lost, or a program was interrupted
 std::condition_variable_any trouble;
+
+/// There is something to do for locks, see retryLocks()
+std::condition_variable_any lockWork;
 
 /// For the one who mounted. After the start nobody reads what this program prints.
 void report(std::string const& what, int level = LOG_WARNING) {
@@ -319,7 +328,7 @@ public:
 		{
 			std::scoped_lock lock{_receiving, state, _sslMutex};
 			if (!_isParked) _parkedAt = Clock::now();
-			_isParked = true;
+			_isParked = _isAgain = true;
 			_isConnected = false;
 			if (_ssl) SSL_free(std::exchange(_ssl, nullptr));
 			if (_fd >= 0) close(_fd.exchange(-1));
@@ -362,6 +371,8 @@ public:
 	}
 
 	uint64_t lastNumber() const { return _lastNumber; }
+	/// Whether there was a connection before this one
+	bool isAgain() const { return _isAgain; }
 	/// Whether all requests up to this number were answered. Those for news do not count.
 	bool isAnsweredUpTo(uint64_t number) const {
 		auto first = _unanswered.begin();
@@ -481,6 +492,7 @@ private:
 		Sending              sending;
 		uint64_t             number{0};
 		bool                 isSent{false};      ///< The server may have done it
+		bool                 isRepeated{false};
 	};
 	static constexpr int    Tags = 60000;
 	static constexpr size_t FewBatches = 2;  ///< What one program waits for, and a file that it has closed before
@@ -493,13 +505,14 @@ private:
 	/// Send a batch, or send it again.
 	void transmit(std::shared_ptr<Batch> const& batch) {
 		batch->sent = Clock::now();
+		batch->isRepeated = batch->isSent;
 		batch->isSent = true;
 		batch->received = 0;
 		std::vector<size_t> wanted;
 		for (size_t i = 0; i < batch->requests.size(); ++i) {
 			auto const type = batch->requests[i].type();
 			// What has made something must not do it again: that would be an error
-			if (batch->isAnswered[i] && (type == MkDir || type == Symlink) && !batch->responses[i].error()) {
+			if (batch->isAnswered[i] && (type == MkDir || type == Symlink || type == Link) && !batch->responses[i].error()) {
 				++batch->received;
 				continue;
 			}
@@ -559,6 +572,7 @@ private:
 
 	void complete(std::shared_ptr<Batch> const& batch, size_t index, Response&& response) {
 		batch->responses[index] = std::move(response);
+		batch->responses[index].isRepeated = batch->isRepeated;
 		batch->isAnswered[index] = true;
 		++batch->received;
 		if (!options.batch && batch->received < batch->requests.size()) {
@@ -666,6 +680,7 @@ private:
 	std::atomic<bool>    _isParked{false};     ///< Requests are kept, except those for recovery
 	std::atomic<bool>    _isConnected{false};  ///< While it is parked: the server has accepted the user again
 	bool                 _isGivenUp{false};   ///< Requests fail
+	bool                 _isAgain{false};
 	Clock::time_point    _parkedAt{};
 	std::atomic<Clock::time_point> _heardAt{Clock::now()};
 	uint64_t             _lastNumber{0};
@@ -716,6 +731,12 @@ public:
 		return std::exchange(_asked->request, nullptr);
 	}
 
+	/// Whether a signal has come for the program, whatever it does with it
+	bool isInterrupted() const {
+		std::lock_guard lock{state};
+		return _asked->request && interrupted.count(_asked->number) != 0;
+	}
+
 	static bool isAnyInterrupted() { return !interrupted.empty(); }
 
 	/// Answer the questions of programs that have been killed.
@@ -743,6 +764,7 @@ private:
 		if (waiting.count(reinterpret_cast<uint64_t>(number)) == 0) return;
 		interrupted.insert(reinterpret_cast<uint64_t>(number));
 		trouble.notify_all();
+		lockWork.notify_all();
 	}
 
 	/// The kernel adds SIGKILL to what waits for a thread when any signal is going to end it.
@@ -808,6 +830,14 @@ int fuse_reply_readlink(Question const& question, char const* target) {
 int fuse_reply_write(Question const& question, size_t count) {
 	auto* const request = question.take();
 	return request ? ::fuse_reply_write(request, count) : -ENOENT;
+}
+int fuse_reply_statfs(Question const& question, struct statvfs const* space) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_statfs(request, space) : -ENOENT;
+}
+int fuse_reply_lock(Question const& question, struct flock const* lock) {
+	auto* const request = question.take();
+	return request ? ::fuse_reply_lock(request, lock) : -ENOENT;
 }
 int fuse_reply_buf(Question const& question, char const* data, size_t size) {
 	auto* const request = question.take();
@@ -879,6 +909,36 @@ struct Writing {
 	}
 };
 
+struct OpenFile;
+
+/// Locks of 'flock' belong to the open file, those of 'fcntl' to what the kernel says: a process, or an open file too.
+struct LockOwner {
+	uint64_t number;
+	bool     isFlock;
+
+	bool operator==(LockOwner const& other) const { return number == other.number && isFlock == other.isFlock; }
+};
+
+/// A range of a file, both ends included
+struct HeldLock {
+	OpenFile*  file;  ///< It was taken through
+	LockOwner  owner;
+	uint64_t   first;
+	uint64_t   last;
+	bool       isExclusive;
+	uint32_t   process;
+	uint64_t   id{0};              ///< Changes when the range does
+	bool       isWanting{false};   ///< Not taken again yet, as the server still has it for the old connection
+};
+
+/// Where a file is
+struct Place {
+	uint64_t    directory;  ///< Its inode number
+	std::string name;
+
+	bool operator==(Place const& other) const { return directory == other.directory && name == other.name; }
+};
+
 struct Node {
 	uint32_t    fid{NoFid};
 	uint64_t    lookups{0};
@@ -893,8 +953,9 @@ struct Node {
 	std::deque<std::pair<Question, size_t>> held;  ///< Those of them that a program still waits for, and their sizes
 	unsigned    changes{0};   ///< Counts what makes data that was read before useless
 	int         error{0};     ///< Of a write that was already reported as done
-	uint64_t    parent{0};    ///< Inode number of the directory it was looked up in
-	std::string name;         ///< There, to find the file again on a new connection
+	std::vector<Place> places;  ///< To find it again on a new connection, the last one first. Hard links are others
+	std::vector<HeldLock> locks;
+	bool        isAppended{false};  ///< Somebody has opened it with O_APPEND
 	bool        isStale{false};       ///< It was not found again, so the server does not know the fid
 	Clock::time_point wroteAt{};      ///< When the server confirmed a write that was not synced since
 	Clock::time_point unsafeUntil{};  ///< The server may have lost such a write
@@ -915,6 +976,10 @@ struct OpenFile {
 	std::vector<std::shared_ptr<Block>> blocks;  ///< Read ahead, or about to arrive
 	uint32_t flags{O_RDONLY};  ///< To open it again
 	bool     isUnsafe{false};  ///< The server may have lost what was written
+	bool     isLockLost{false};  ///< Somebody else may have got a lock of it. The server does not know the fid then
+	uint64_t number{++lastNumber};  ///< Never used again, unlike the address
+
+	static inline uint64_t lastNumber{0};
 };
 
 struct Entry {
@@ -945,6 +1010,16 @@ Node root;
 std::unordered_map<uint64_t, Node*> nodes;  ///< By inode number
 std::set<OpenFile*> openFiles;              ///< Those that the server has opened
 std::set<OpenDirectory*> openDirectories;
+
+OpenFile* findOpen(OpenFile* file, uint64_t number) {
+	return openFiles.count(file) != 0 && file->number == number ? file : nullptr;
+}
+OpenFile* newOpenFile(Node* node, uint32_t fid) {
+	auto* const file = new OpenFile;
+	file->node = node;
+	file->fid = fid;
+	return file;
+}
 
 Node* nodeOf(fuse_ino_t inode) { return inode == FUSE_ROOT_ID ? &root : reinterpret_cast<Node*>(inode); }
 
@@ -1039,11 +1114,19 @@ Node* lastChild(Node const& directory, std::string const& name) {
 	return node == nodes.end() ? nullptr : node->second;
 }
 
+/// The node is not there any more.
+void unplace(Node& node, Node const& directory, std::string const& name) {
+	auto const found = std::find(node.places.begin(), node.places.end(), Place{directory.attributes.st_ino, name});
+	if (found != node.places.end()) node.places.erase(found);
+}
+
 /// Remember where a node is.
 void place(Node& node, Node& directory, std::string const& name) {
 	if (&node == &root) return;
-	node.parent = directory.attributes.st_ino;
-	node.name = name;
+	unplace(node, directory, name);
+	constexpr size_t MaxPlaces = 16;  // Backups can make thousands of links to a file
+	if (node.places.size() >= MaxPlaces) node.places.erase(node.places.begin());
+	node.places.push_back({directory.attributes.st_ino, name});
 	directory.children[name].inode = node.attributes.st_ino;
 }
 
@@ -1283,9 +1366,12 @@ void replyMissing(Question const& request, double time) {
 	fuse_reply_entry(request, &missing);
 }
 
+void forgetLocks(OpenFile const& file);
+
 void closeFile(OpenFile* file) {
 	onceWritten(*file->node, [=] {
-		server->clunk(file->fid);
+		server->clunk(file->fid);  // The server releases its locks
+		forgetLocks(*file);
 		openFiles.erase(file);
 		delete file;
 	});
@@ -1613,17 +1699,21 @@ void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 	auto const opened = *info;
 	bool const isTruncated = (opened.flags & O_TRUNC) != 0;  // libfuse has the kernel leave that to this program
 	bool const isRead = (opened.flags & O_ACCMODE) == O_RDONLY && !isTruncated;
-	if (auto const parent = nodes.find(node->parent); isRead && parent != nodes.end() && parent->second) {
-		parent->second->habit = std::min(parent->second->habit + 2, 8);
+	if (opened.flags & O_APPEND) node->isAppended = true;
+	if (isRead && !node->places.empty()) {
+		auto const parent = nodes.find(node->places.back().directory);
+		if (parent != nodes.end() && parent->second) parent->second->habit = std::min(parent->second->habit + 2, 8);
 	}
 	if (node->ahead) {
 		auto const ahead = node->ahead;
 		if (isRead && !node->isWriting() && ahead->block->changes == node->changes && Clock::now() < ahead->until) {
 			node->ahead.reset();
 			auto reply = opened;
-			reply.fh = reinterpret_cast<uint64_t>(new OpenFile{node, ahead->fid, false, 0, true, {ahead->block}});
+			auto* const file = newOpenFile(node, ahead->fid);
+			file->blocks.push_back(ahead->block);
+			reply.fh = reinterpret_cast<uint64_t>(file);
 			reply.keep_cache = true;  // The attributes are as new as this, and the kernel has compared them
-			replyOpened(request, reinterpret_cast<OpenFile*>(reply.fh), reply);
+			replyOpened(request, file, reply);
 			return;
 		}
 		dropAhead(*node);
@@ -1633,7 +1723,7 @@ void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 			changed(*node);
 			++node->changes;
 		}
-		auto* file = new OpenFile{node, server->newFid(), false, 0, true, {}};
+		auto* file = newOpenFile(node, server->newFid());
 		file->flags = static_cast<uint32_t>(opened.flags & (O_ACCMODE | O_DIRECT));
 		auto requests = together(walk(node->fid, file->fid),
 				std::move(Request{LOpen}.add(file->fid).add(file->flags | (isTruncated ? O_TRUNC : 0U))),
@@ -1711,8 +1801,9 @@ void create(Question const& request, fuse_ino_t parent, char const* name, mode_t
 		auto* node = remember(nodeFid, attributes, since);
 		learnChild(*directory, name, attributes.st_ino, since);
 		place(*node, *directory, name);
+		if (opened.flags & O_APPEND) node->isAppended = true;
 		auto const entry = entryOf(*node, *directory, name);
-		auto* const file = new OpenFile{node, fid, false, 0, true, {}};
+		auto* const file = newOpenFile(node, fid);
 		file->flags = static_cast<uint32_t>(opened.flags & O_ACCMODE);
 		openFiles.insert(file);
 		auto reply = opened;
@@ -1831,13 +1922,19 @@ void sync(Question const& request, OpenFile& file, bool onDisk) {
 void fsync(Question const& request, fuse_ino_t, int, fuse_file_info* info) {
 	sync(request, *reinterpret_cast<OpenFile*>(info->fh), true);
 }
+void releaseLocksOf(OpenFile& file, LockOwner owner, std::function<void()> done);
+
+/// A program closes a file: it can still be open elsewhere.
 void flush(Question const& request, fuse_ino_t, fuse_file_info* info) {
 	auto& file = *reinterpret_cast<OpenFile*>(info->fh);
-	if (!file.hasWritten) {
-		fuse_reply_err(request, 0);
-		return;
-	}
-	sync(request, file, options.syncOnClose);
+	std::lock_guard lock{state};
+	releaseLocksOf(file, {info->lock_owner, false}, [=, &file, number = file.number] {
+		if (!findOpen(&file, number) || !file.hasWritten) {
+			fuse_reply_err(request, 0);
+		} else {
+			sync(request, file, options.syncOnClose);
+		}
+	});
 }
 void release(Question const& request, fuse_ino_t, fuse_file_info* info) {
 	auto* file = reinterpret_cast<OpenFile*>(info->fh);
@@ -1860,21 +1957,27 @@ void replyRemoved(Question const& request, Node const& directory, std::string co
 	}, {Purpose::Normal, std::move(removal)});
 }
 
-/// Make a directory or a symbolic link, with a request for that.
-void makeNode(Question const& request, fuse_ino_t parent, char const* name, Request make) {
+/// Make a directory or a link, with a request for that. 'linked' is the inode number for a hard link.
+void makeNode(Question const& request, fuse_ino_t parent, char const* name, Request make, uint64_t linked = 0) {
 	auto* const directory = nodeOf(parent);
 	bool const isDirectory = make.type() == MkDir;
+	bool const isLink = make.type() == Link;
 	auto const fid = server->newFid();
 	aboutToChange(*directory, name);
 	changeNames(*directory, name, true);
 	server->send(together(std::move(make), walk(directory->fid, fid, name), getAttrAndWatch(fid)),
 			[=, name = std::string{name}, since = changeCount](Responses& responses) {
 		Attributes attributes;
-		int const error = responses[0].error();
+		int error = responses[0].error();
 		if (responses[1].error()) {
 			server->forget(fid);
 			fuse_reply_err(request, error ? error : EIO);
-		} else if (error || !readAttributes(responses[2], attributes)) {
+			return;
+		}
+		bool const isRead = readAttributes(responses[2], attributes);
+		// The kernel knew that there was no such name. So it was this request, before the connection was lost
+		if (error == EEXIST && isLink && responses[0].isRepeated && isRead && attributes.st_ino == linked) error = 0;
+		if (error || !isRead) {
 			server->clunk(fid);
 			fuse_reply_err(request, error ? error : EIO);
 		} else {
@@ -1895,6 +1998,13 @@ void symlink(Question const& request, char const* target, fuse_ino_t parent, cha
 	std::lock_guard lock{state};
 	makeNode(request, parent, name, std::move(Request{Symlink}.add(nodeOf(parent)->fid).add(name).add(target)
 			.add(uint32_t{getgid()})));
+}
+void link(Question const& request, fuse_ino_t inode, fuse_ino_t parent, char const* name) {
+	std::lock_guard lock{state};
+	auto* const node = nodeOf(inode);
+	changed(*node);
+	makeNode(request, parent, name, std::move(Request{Link}.add(nodeOf(parent)->fid).add(node->fid).add(name)),
+			node->attributes.st_ino);
 }
 void readlink(Question const& request, fuse_ino_t inode) {
 	std::lock_guard lock{state};
@@ -1917,7 +2027,10 @@ void removeName(Question const& request, fuse_ino_t parent, char const* name, ui
 	auto* directory = nodeOf(parent);
 	aboutToChange(*directory, name);
 	replyRemoved(request, *directory, name, std::move(Request{UnlinkAt}.add(directory->fid).add(name).add(flags)),
-			[directory, name = std::string{name}] { changeNames(*directory, name, false); });
+			[directory, name = std::string{name}] {
+		changeNames(*directory, name, false);
+		if (auto* const node = lastChild(*directory, name)) unplace(*node, *directory, name);
+	});
 }
 void unlink(Question const& request, fuse_ino_t parent, char const* name) { removeName(request, parent, name, 0); }
 void rmdir(Question const& request, fuse_ino_t parent, char const* name) { removeName(request, parent, name, 0x200); }
@@ -1938,7 +2051,12 @@ void rename(Question const& request, fuse_ino_t parent, char const* name, fuse_i
 			[=, name = std::string{name}, newName = std::string{newName}] {
 		changeNames(*from, name, false);
 		auto* const node = lastChild(*from, name);
-		if (node && node->parent == from->attributes.st_ino && node->name == name) place(*node, *to, newName);
+		auto* const old = lastChild(*to, newName);
+		if (old && old != node) unplace(*old, *to, newName);
+		if (node) {
+			unplace(*node, *from, name);
+			place(*node, *to, newName);
+		}
 		if (auto const child = from->children.find(name); child != from->children.end()) {
 			to->children[newName] = {child->second.inode, {}};  // To find the node when it changes again
 			from->children.erase(name);
@@ -2134,6 +2252,482 @@ void releasedir(Question const& request, fuse_ino_t, fuse_file_info* info) {
 	finishDirectory(directory);
 }
 
+void statfs(Question const& request, fuse_ino_t inode) {
+	std::lock_guard lock{state};
+	server->send(together(std::move(Request{Statfs}.add(nodeOf(inode ? inode : FUSE_ROOT_ID)->fid))),
+			[=](Responses& responses) {
+		auto& response = responses[0];
+		if (int const error = response.error()) {
+			fuse_reply_err(request, error);
+			return;
+		}
+		struct statvfs space{};
+		response.get<uint32_t>();  // The type of the file system
+		space.f_bsize = space.f_frsize = response.get<uint32_t>();
+		space.f_blocks = response.get<uint64_t>();
+		space.f_bfree = response.get<uint64_t>();
+		space.f_bavail = response.get<uint64_t>();
+		space.f_files = response.get<uint64_t>();
+		space.f_ffree = space.f_favail = response.get<uint64_t>();
+		space.f_fsid = response.get<uint64_t>();
+		space.f_namemax = response.get<uint32_t>();
+		response.isShort() ? fuse_reply_err(request, EIO) : fuse_reply_statfs(request, &space);
+	});
+}
+
+// ---- Locks ----------------------------------------------------------------------------------------------------------
+//
+// The server never waits for a lock, so this program asks again and again for programs that wait. It releases all locks
+// when a connection ends. So on a new one they have to be taken again, and somebody else can have been faster: then the
+// file that was locked is closed, as programs must not go on to change what others have locked now.
+
+enum class LockType : uint8_t { Shared, Exclusive, None };
+enum class LockStatus : uint8_t { Success, Blocked, Failed, Grace };
+
+constexpr uint64_t LastOffset = std::numeric_limits<int64_t>::max();  ///< Of a range up to the end of any file
+constexpr uint32_t Reclaim = 2;  ///< Says that the client had the lock before. libapsio does not look at it yet
+constexpr auto LockPause = std::chrono::milliseconds{5};  ///< The first one, and then twice as long up to the last
+constexpr auto MaxLockPause = std::chrono::milliseconds{250};
+
+/// A program that waits for a lock
+struct LockWait {
+	Question          request;
+	HeldLock          wanted;
+	uint64_t          file;    ///< Its number
+	bool              isPatient;
+	Clock::duration   pause{LockPause};
+	Clock::time_point next{};
+};
+std::list<LockWait> lockWaits;  ///< Those for which nothing was sent to the server
+size_t wantingLocks{0};         ///< At most so many locks are not taken again yet
+
+/// A file that was locked, so that the kernel has to read it again
+struct Refreshing {
+	Question   request;  ///< It is answered when that is done
+	fuse_ino_t inode;
+	off_t      size;     ///< How long the file is now, or 0 if that is not known or nobody appends to it
+};
+std::deque<Refreshing> toRefresh;
+std::condition_variable_any refreshWork;
+
+/// Tells the locks of this mount from those of others, also when they are left over from an earlier connection.
+std::string const& lockPrefix() {
+	static std::string const prefix = [] {
+		std::random_device random;
+		char text[32];
+		snprintf(text, sizeof(text), "%08x%08x-", random(), random());
+		return std::string{text};
+	}();
+	return prefix;
+}
+
+/// The rest of a request for a lock, or about one
+Request& addLock(Request& request, HeldLock const& lock) {
+	char owner[32];
+	snprintf(owner, sizeof(owner), "%c%" PRIx64, lock.owner.isFlock ? 'f' : 'p', lock.owner.number);
+	// No length means up to the end of any file. That would reach the place for 'flock' too, see setFlock()
+	bool const isToEnd = lock.last == LastOffset && !options.ordered;
+	return request.add(lock.first).add(isToEnd ? 0 : lock.last - lock.first + 1).add(lock.process)
+			.add(std::string_view{lockPrefix() + owner});
+}
+Request askLock(HeldLock const& lock, LockType type, uint32_t flags = 0) {
+	Request request{Lock};
+	request.add(lock.file->fid).add(static_cast<uint8_t>(type)).add(flags);
+	return std::move(addLock(request, lock));
+}
+LockType typeOf(HeldLock const& lock) { return lock.isExclusive ? LockType::Exclusive : LockType::Shared; }
+Request askWhoLocks(HeldLock const& lock) {
+	Request request{GetLock};
+	request.add(lock.file->fid).add(static_cast<uint8_t>(typeOf(lock)));
+	return std::move(addLock(request, lock));
+}
+
+/// Who has a lock that is in the way
+struct LockHolder {
+	LockType    type;
+	uint64_t    first;
+	uint64_t    last;
+	uint32_t    process;
+	std::string client;
+
+	explicit LockHolder(Response& response) :
+		type{response.get<uint8_t>()}, first{response.get<uint64_t>()}, last{response.get<uint64_t>()},
+		process{response.get<uint32_t>()}, client{response.bytes(response.get<uint16_t>())} {
+		last = last == 0 ? LastOffset : first + last - 1;
+	}
+	bool isOurs() const { return client.compare(0, lockPrefix().size(), lockPrefix()) == 0; }
+};
+
+/// Whether the server keeps a lock only for an earlier connection, whose end it has not noticed yet: this client does
+/// not know of such a lock.
+bool isLeftOver(Node const& node, LockHolder const& holder, HeldLock const& wanted) {
+	if (!server->isAgain() || holder.type == LockType::None || !holder.isOurs()) return false;
+	return std::none_of(node.locks.begin(), node.locks.end(), [&](HeldLock const& held) {
+		return !(held.owner == wanted.owner) && held.first <= holder.last && holder.first <= held.last;
+	});
+}
+
+/// Whether another program of this mount has a lock that is in the way.
+bool isLockedHere(Node const& node, HeldLock const& wanted) {
+	return std::any_of(node.locks.begin(), node.locks.end(), [&](HeldLock const& held) {
+		return !(held.owner == wanted.owner) && (held.isExclusive || wanted.isExclusive)
+				&& held.first <= wanted.last && wanted.first <= held.last;
+	});
+}
+
+uint64_t lastLockId{0};
+
+/// Take a range out of the locks of an owner.
+void removeLocks(Node& node, LockOwner const& owner, uint64_t first, uint64_t last) {
+	std::vector<HeldLock> kept;
+	for (auto const& held : node.locks) {
+		if (!(held.owner == owner) || held.last < first || last < held.first) {
+			kept.push_back(held);
+			continue;
+		}
+		if (held.first < first) {
+			kept.push_back(held);
+			kept.back().last = first - 1;
+			kept.back().id = ++lastLockId;
+		}
+		if (last < held.last) {
+			kept.push_back(held);
+			kept.back().first = last + 1;
+			kept.back().id = ++lastLockId;
+		}
+	}
+	node.locks = std::move(kept);
+}
+void addHeldLock(Node& node, HeldLock lock) {
+	removeLocks(node, lock.owner, lock.first, lock.last);
+	lock.id = ++lastLockId;
+	node.locks.push_back(lock);
+}
+
+/// The file is closed, or the server has closed it.
+void forgetLocks(OpenFile const& file) {
+	auto& locks = file.node->locks;
+	locks.erase(std::remove_if(locks.begin(), locks.end(), [&](auto const& held) { return held.file == &file; }),
+			locks.end());
+	for (auto wait = lockWaits.begin(); wait != lockWaits.end();) {
+		if (wait->file != file.number) {
+			++wait;
+			continue;
+		}
+		auto const request = wait->request;
+		wait = lockWaits.erase(wait);
+		fuse_reply_err(request, EIO);
+	}
+}
+
+/// Programs of this mount that wait for a lock of the file do not have to wait for the next time.
+void retrySoon(Node const& node) {
+	for (auto& wait : lockWaits) {
+		if (wait.wanted.file->node != &node) continue;
+		wait.next = {};
+		wait.pause = LockPause;
+	}
+	lockWork.notify_all();
+}
+
+/// Release a range. What was written under the lock has to be at the server before anybody else can get it.
+void releaseLock(OpenFile* file, HeldLock range, std::function<void(int)> done) {
+	onceWritten(*file->node, [=, number = file->number]() mutable {
+		auto const& locks = file->node->locks;
+		auto const isSame = [&](HeldLock const& held) { return held.owner == range.owner; };
+		auto const held = std::find_if(locks.begin(), locks.end(), isSame);
+		if (!findOpen(file, number) || held == locks.end()) {
+			done(0);
+			return;
+		}
+		range.process = held->process;  // The kernel does not tell it now, and to the server it is a part of the owner
+		server->send(together(askLock(range, LockType::None)), [=](Responses& responses) {
+			int error = responses[0].error();
+			if (!error && responses[0].get<uint8_t>() != 0) error = ENOLCK;
+			if (auto* const same = findOpen(file, number)) {
+				if (!error) removeLocks(*same->node, range.owner, range.first, range.last);
+				retrySoon(*same->node);
+			}
+			done(error);
+		});
+	});
+}
+/// A process has closed the file somewhere, and loses all its locks of it, whatever else it has open.
+void releaseLocksOf(OpenFile& file, LockOwner owner, std::function<void()> done) {
+	auto const& locks = file.node->locks;
+	auto const found = std::find_if(locks.begin(), locks.end(), [&](auto const& held) { return held.owner == owner; });
+	if (found == locks.end()) {
+		done();
+		return;
+	}
+	auto range = *found;
+	range.file = &file;
+	range.first = 0;
+	range.last = LastOffset;
+	releaseLock(&file, range, [=](int) { done(); });
+}
+
+/// Somebody else has the lock.
+void waitForLock(LockWait wait) {
+	if (wait.request.isInterrupted()) {
+		fuse_reply_err(wait.request, EINTR);
+		return;
+	}
+	wait.next = Clock::now() + wait.pause;
+	wait.pause = std::min<Clock::duration>(wait.pause * 2, MaxLockPause);
+	lockWaits.push_back(std::move(wait));
+	lockWork.notify_all();
+}
+
+/// The program has it. What was read before can be older than what the last owner has written.
+void takeLock(LockWait const& wait, OpenFile const& file, Response& response, uint64_t since) {
+	auto& node = *file.node;
+	addHeldLock(node, wait.wanted);
+	if (wait.request.isAnswered()) {  // The program was killed
+		releaseLock(wait.wanted.file, wait.wanted, [](int) {});
+		return;
+	}
+	++node.changes;
+	off_t size = 0;
+	if (!node.isWriting() && readAttributes(response, node, since)) {
+		if (node.isAppended) size = node.attributes.st_size;
+	} else {
+		changed(node);
+	}
+	toRefresh.push_back({wait.request, reinterpret_cast<fuse_ino_t>(&node), size});
+	refreshWork.notify_all();
+}
+
+void askForLock(LockWait const& wait) {
+	auto* const file = wait.wanted.file;
+	if (isLockedHere(*file->node, wait.wanted)) {
+		wait.isPatient ? waitForLock(wait) : void(fuse_reply_err(wait.request, EAGAIN));
+		return;
+	}
+	server->send(together(askLock(wait.wanted, typeOf(wait.wanted)), getAttrAndWatch(file->node->fid)),
+			[=, since = changeCount](Responses& responses) {
+		auto* const same = findOpen(file, wait.file);
+		int const error = responses[0].error();
+		auto const status = LockStatus{error ? uint8_t{0} : responses[0].get<uint8_t>()};
+		if (error || !same || status == LockStatus::Failed) {
+			fuse_reply_err(wait.request, error ? error : same ? ENOLCK : EIO);
+		} else if (status == LockStatus::Success) {
+			takeLock(wait, *same, responses[1], since);
+		} else if (wait.isPatient || status == LockStatus::Grace) {
+			waitForLock(wait);
+		} else if (!server->isAgain()) {
+			fuse_reply_err(wait.request, EAGAIN);
+		} else {
+			server->send(together(askWhoLocks(wait.wanted)), [=](Responses& answers) {
+				auto* const still = findOpen(file, wait.file);
+				if (still && !answers[0].error()) {
+					LockHolder const holder{answers[0]};
+					if (holder.type == LockType::None || isLeftOver(*still->node, holder, wait.wanted)) {
+						waitForLock(wait);
+						return;
+					}
+				}
+				fuse_reply_err(wait.request, EAGAIN);
+			});
+		}
+	});
+}
+
+void changeLock(Question const& request, OpenFile* file, HeldLock const& wanted, LockType type, bool isPatient) {
+	if (file->isLockLost && type != LockType::None) {
+		fuse_reply_err(request, ESTALE);
+	} else if (file->isLockLost) {
+		fuse_reply_err(request, 0);  // It has none any more
+	} else if (type == LockType::None) {
+		releaseLock(file, wanted, [=](int error) { fuse_reply_err(request, error); });
+	} else {
+		askForLock(LockWait{request, wanted, file->number, isPatient});
+	}
+}
+
+HeldLock lockOf(fuse_file_info const& info, struct flock const& lock) {
+	auto* const file = reinterpret_cast<OpenFile*>(info.fh);
+	auto const first = static_cast<uint64_t>(lock.l_start);
+	return {file, {info.lock_owner, false}, first,
+			lock.l_len == 0 ? LastOffset : first + static_cast<uint64_t>(lock.l_len) - 1,
+			lock.l_type == F_WRLCK, static_cast<uint32_t>(lock.l_pid)};
+}
+
+void setLock(Question const& request, fuse_ino_t, fuse_file_info* info, struct flock* lock, int isPatient) {
+	std::lock_guard guard{state};
+	auto const type = lock->l_type == F_UNLCK ? LockType::None
+		: lock->l_type == F_WRLCK ? LockType::Exclusive : LockType::Shared;
+	changeLock(request, reinterpret_cast<OpenFile*>(info->fh), lockOf(*info, *lock), type, isPatient != 0);
+}
+
+/// Locks of 'flock' do not conflict with those of 'fcntl' on a local disk, and some programs take both. So they lock a
+/// place that 'fcntl' can not reach. The kernel's 9P client locks up to the end, so both respect each other.
+void setFlock(Question const& request, fuse_ino_t, fuse_file_info* info, int operation) {
+	std::lock_guard lock{state};
+	auto* const file = reinterpret_cast<OpenFile*>(info->fh);
+	int const what = operation & ~LOCK_NB;
+	// Other servers may pass locks on to their kernel, which has no such place
+	auto const place = options.ordered ? LastOffset + 1 : 0;
+	HeldLock const wanted{file, {file->number, true}, place, options.ordered ? place : LastOffset, what == LOCK_EX, 0};
+	auto const type = what == LOCK_UN ? LockType::None : what == LOCK_EX ? LockType::Exclusive : LockType::Shared;
+	changeLock(request, file, wanted, type, (operation & LOCK_NB) == 0);
+}
+
+void getLock(Question const& request, fuse_ino_t, fuse_file_info* info, struct flock* lock) {
+	std::lock_guard guard{state};
+	auto const wanted = lockOf(*info, *lock);
+	server->send(together(askWhoLocks(wanted)), [=, number = wanted.file->number, asked = *lock](Responses& responses) {
+		if (int const error = responses[0].error()) {
+			fuse_reply_err(request, error);
+			return;
+		}
+		LockHolder const holder{responses[0]};
+		auto* const file = findOpen(wanted.file, number);
+		auto reply = asked;
+		if (holder.type == LockType::None || !file || isLeftOver(*file->node, holder, wanted)) {
+			reply.l_type = F_UNLCK;
+		} else {
+			reply.l_type = holder.type == LockType::Exclusive ? F_WRLCK : F_RDLCK;
+			reply.l_whence = SEEK_SET;
+			reply.l_start = static_cast<off_t>(std::min(holder.first, LastOffset));
+			reply.l_len = holder.last >= LastOffset ? 0 : static_cast<off_t>(holder.last - holder.first + 1);
+			reply.l_pid = holder.isOurs() ? static_cast<pid_t>(holder.process) : 0;  // A process of another computer
+		}
+		fuse_reply_lock(request, &reply);
+	});
+}
+
+/// Somebody else can have the lock, so the program must not change the file any more. Its requests get errors as if the
+/// file was gone, and those that wait to be sent again too.
+void loseLock(OpenFile& file) {
+	auto const& places = file.node->places;
+	report("a lock was lost. The program has to open the file again: " + (places.empty() ? "" : places.back().name),
+			LOG_ERR);
+	file.isLockLost = true;
+	forgetLocks(file);
+	server->drop(file.fid);
+}
+
+/// A lock of the old connection was asked for again.
+void takeLockAgain(OpenFile& file, uint64_t id, Response& response, Response& whoLocks) {
+	auto& locks = file.node->locks;
+	auto const lock = std::find_if(locks.begin(), locks.end(), [&](auto const& held) { return held.id == id; });
+	if (lock == locks.end() || file.isLockLost) return;  // Released meanwhile
+	int const error = response.error();
+	auto const status = LockStatus{error ? uint8_t{0} : response.get<uint8_t>()};
+	if (!error && status == LockStatus::Success) {
+		lock->isWanting = false;
+		return;
+	}
+	bool isWanting = !error && status == LockStatus::Grace;
+	if (!error && status == LockStatus::Blocked && !whoLocks.error()) {
+		LockHolder const holder{whoLocks};
+		// Until the server has released it for the old connection, nobody else can get it
+		isWanting = holder.type == LockType::None || isLeftOver(*file.node, holder, *lock);
+	}
+	if (!isWanting) {
+		loseLock(file);
+		return;
+	}
+	lock->isWanting = true;
+	++wantingLocks;
+	lockWork.notify_all();
+}
+
+/// Add requests for the locks of a file, two for each. Returns their numbers.
+std::vector<uint64_t> askForLocksAgain(OpenFile const& file, std::vector<Request>& requests) {
+	std::vector<uint64_t> result;
+	for (auto& held : file.node->locks) {
+		if (held.file != &file) continue;
+		requests.push_back(askLock(held, typeOf(held), Reclaim));
+		requests.push_back(askWhoLocks(held));
+		held.isWanting = true;
+		result.push_back(held.id);
+	}
+	return result;
+}
+
+/// Ask for all locks that the server had for the old connection.
+void askForWantingLocks() {
+	wantingLocks = 0;
+	for (auto* const file : openFiles) {
+		auto const& locks = file->node->locks;
+		for (auto const& held : locks) {
+			if (held.file != file || !held.isWanting) continue;
+			++wantingLocks;
+			server->send(together(askLock(held, typeOf(held), Reclaim), askWhoLocks(held)),
+					[file, number = file->number, id = held.id](Responses& responses) {
+				if (auto* const same = findOpen(file, number)) takeLockAgain(*same, id, responses[0], responses[1]);
+			});
+		}
+	}
+}
+
+/// Ask again for locks that others had.
+[[noreturn]] void retryLocks() {
+	std::unique_lock lock{state};
+	auto nextWanting = Clock::time_point{};
+	auto wantingSince = nextWanting;
+	while (true) {
+		auto const now = Clock::now();
+		auto next = Clock::time_point::max();
+		std::list<LockWait> due;
+		for (auto each = lockWaits.begin(); each != lockWaits.end();) {
+			auto const wait = each++;
+			if (wait->next <= now || wait->request.isAnswered() || wait->request.isInterrupted()) {
+				due.splice(due.end(), lockWaits, wait);
+			} else {
+				next = std::min(next, wait->next);
+			}
+		}
+		for (auto const& wait : due) {
+			if (wait.request.isInterrupted()) {
+				fuse_reply_err(wait.request, EINTR);
+			} else if (!wait.request.isAnswered()) {
+				askForLock(wait);
+			}
+		}
+		if (wantingLocks > 0 && !server->isParked()) {
+			if (nextWanting <= now) {
+				askForWantingLocks();
+				// Often the server is about to notice the end of the old connection. Then every moment counts, as
+				// others can take the lock. Later, many clients could be asking
+				if (now > nextWanting + MaxLockPause) wantingSince = now;
+				nextWanting = now + (now < wantingSince + std::chrono::seconds{3} ? LockPause : MaxLockPause);
+			}
+			next = std::min(next, nextWanting);
+		}
+		if (next == Clock::time_point::max()) {
+			lockWork.wait(lock);
+		} else {
+			lockWork.wait_until(lock, next);
+		}
+	}
+}
+
+/// Have the kernel read files again that were locked. It waits for reads that go on, so nobody else may wait for this.
+[[noreturn]] void refreshLocked() {
+	std::unique_lock lock{state};
+	while (true) {
+		refreshWork.wait(lock, [] { return !toRefresh.empty(); });
+		auto const [request, inode, size] = toRefresh.front();
+		toRefresh.pop_front();
+		lock.unlock();
+		// To append, the kernel uses the size that it knows, and does not ask for a new one. Storing the last byte makes
+		// that size larger. It is not the real one, but the kernel forgets it again at once. Nothing makes the size
+		// smaller, but reading and 'stat' ask for it
+		if (size > 0) {
+			char last = 0;
+			fuse_bufvec data = FUSE_BUFVEC_INIT(1);
+			data.buf[0].mem = &last;
+			fuse_lowlevel_notify_store(session, inode, size - 1, &data, FUSE_BUF_NO_SPLICE);
+		}
+		fuse_lowlevel_notify_inval_inode(session, inode, 0, 0);
+		lock.lock();
+		fuse_reply_err(request, 0);
+	}
+}
+
 // ---- Connecting again -----------------------------------------------------------------------------------------------
 //
 // The server has forgotten all fids. Files are looked for by the names they had, one level of directories after
@@ -2165,7 +2759,7 @@ std::shared_ptr<Recovery> planRecovery() {
 		node->wroteAt = {};
 		if (node == &root) continue;
 		node->isStale = true;
-		children[node->parent].push_back(inode);
+		if (!node->places.empty()) children[node->places.back().directory].push_back(inode);
 	}
 	for (auto const& each : forgotten) each.node->isStale = true;
 	for (auto* const file : openFiles) {
@@ -2214,11 +2808,20 @@ void finishRecovery(std::shared_ptr<Recovery> const& plan) {
 void recoverOpen(std::shared_ptr<Recovery> const& plan) {
 	++plan->pending;
 	for (auto* const file : openFiles) {
-		if (file->node->isStale) continue;
+		if (file->node->isStale) forgetLocks(*file);
+		if (file->node->isStale || file->isLockLost) continue;
 		auto const fid = file->fid;
-		sendRecovery(plan, together(walk(file->node->fid, fid), std::move(Request{LOpen}.add(fid).add(file->flags))),
-				[=](Responses& responses) {
-			if (!responses[0].error() && responses[1].error()) server->drop(fid);
+		auto requests = together(walk(file->node->fid, fid), std::move(Request{LOpen}.add(fid).add(file->flags)));
+		auto const locks = askForLocksAgain(*file, requests);
+		sendRecovery(plan, std::move(requests), [=, number = file->number](Responses& responses) {
+			bool const isOpen = !responses[0].error() && !responses[1].error();
+			if (!responses[0].error() && !isOpen) server->drop(fid);
+			auto* const same = findOpen(file, number);
+			if (!same) return;
+			if (!isOpen) forgetLocks(*same);
+			for (size_t i = 0; isOpen && i < locks.size(); ++i) {
+				takeLockAgain(*same, locks[i], responses[2 + 2 * i], responses[3 + 2 * i]);
+			}
 		}, finishRecovery);
 	}
 	for (auto* const directory : openDirectories) {
@@ -2232,8 +2835,23 @@ void recoverOpen(std::shared_ptr<Recovery> const& plan) {
 	if (--plan->pending == 0) finishRecovery(plan);
 }
 
+/// Files that were not found can have other names. All directories have been found, if they are there.
+void lookElsewhere(Recovery& plan) {
+	std::vector<uint64_t> next;
+	for (auto const& [inode, node] : nodes) {
+		if (!node || !node->isStale || node->places.size() < 2) continue;
+		node->places.pop_back();
+		next.push_back(inode);
+	}
+	for (size_t at = 0; at < next.size(); at += MaxAtOnce) {
+		auto const end = next.begin() + static_cast<std::ptrdiff_t>(std::min(at + MaxAtOnce, next.size()));
+		plan.levels.emplace_back(next.begin() + static_cast<std::ptrdiff_t>(at), end);
+	}
+}
+
 /// Find the files of the next level.
 void recoverNodes(std::shared_ptr<Recovery> const& plan) {
+	if (plan->levels.empty()) lookElsewhere(*plan);
 	if (plan->levels.empty()) {
 		plan->stale = static_cast<size_t>(std::count_if(nodes.begin(), nodes.end(),
 				[](auto const& each) { return each.second && each.second->isStale; }));
@@ -2245,12 +2863,12 @@ void recoverNodes(std::shared_ptr<Recovery> const& plan) {
 	++plan->pending;
 	for (auto const inode : level) {
 		auto const found = nodes.find(inode);
-		if (found == nodes.end() || !found->second) continue;  // The kernel has forgotten it meanwhile
+		if (found == nodes.end() || !found->second || found->second->places.empty()) continue;  // Forgotten meanwhile
 		auto const* const node = found->second;
-		auto const parent = nodes.find(node->parent);
+		auto const parent = nodes.find(node->places.back().directory);
 		if (parent == nodes.end() || !parent->second || parent->second->isStale) continue;
 		auto const fid = node->fid;
-		sendRecovery(plan, together(walk(parent->second->fid, fid, node->name), getAttrAndWatch(fid)),
+		sendRecovery(plan, together(walk(parent->second->fid, fid, node->places.back().name), getAttrAndWatch(fid)),
 				[=](Responses& responses) {
 			if (responses[0].error()) return;
 			Attributes attributes;
@@ -2296,10 +2914,14 @@ fuse_lowlevel_ops allOperations() {
 	operations.write = Asking<writeFile>::call;
 	operations.flush = Asking<flush>::call;
 	operations.fsync = Asking<fsync>::call;
+	operations.getlk = Asking<getLock>::call;
+	operations.setlk = Asking<setLock>::call;
+	operations.flock = Asking<setFlock>::call;
 	operations.release = Asking<release>::call;
 	operations.create = Asking<create>::call;
 	operations.mkdir = Asking<mkdir>::call;
 	operations.symlink = Asking<symlink>::call;
+	operations.link = Asking<link>::call;
 	operations.readlink = Asking<readlink>::call;
 	operations.unlink = Asking<unlink>::call;
 	operations.rmdir = Asking<rmdir>::call;
@@ -2308,6 +2930,7 @@ fuse_lowlevel_ops allOperations() {
 	operations.readdir = Asking<readdir>::call;
 	operations.readdirplus = Asking<readdirplus>::call;
 	operations.releasedir = Asking<releasedir>::call;
+	operations.statfs = Asking<statfs>::call;
 	return operations;
 }
 
@@ -2668,6 +3291,8 @@ int main(int argc, char** argv) {
 	fuse_daemonize(settings.foreground);
 	std::thread{receive, std::cref(settings)}.detach();
 	std::thread{supervise}.detach();
+	std::thread{retryLocks}.detach();
+	std::thread{refreshLocked}.detach();
 	if (options.news) std::thread{keepInTouch}.detach();
 	int const result = serve();
 	std::lock_guard lock{state};  // Nobody may answer any more

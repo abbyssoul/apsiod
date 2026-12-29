@@ -50,6 +50,9 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
 - Packages are built in Ubuntu 22.04, so that they need no newer glibc, see `docs/releasing.md`. After changes to
   `packaging/`, `systemd/` or install rules, run `packaging/test-install.sh`, one at a time: systemd in several containers
   runs out of the user's inotify instances. An update must never restart a service: that ends the mounts of all clients.
+- Locks of `mount.9pfuse`: a program that had a lock must never write after somebody else could get it. So the server is
+  told to forget the file when a lock was not taken again, and writes are answered before a lock is released. The kernel
+  names no process when it releases a lock, but to the server that is a part of the owner.
 - `mount.9pfuse` must never send writes that overlap at the same time: the server's threads do them in any order, and older
   content won. libfuse leaves `O_TRUNC` to the client. After changes to how it connects again, run its tests with
   AddressSanitizer and ThreadSanitizer too: answers arrive for files and programs that are gone.

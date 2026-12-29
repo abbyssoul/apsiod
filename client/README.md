@@ -89,6 +89,19 @@ waits at the server, which answers when others have changed a file that the clie
 The tests have two mounts and a program on the server change the same files at random, and compare after each step.
 `SEED` repeats a run, and `RANDOM_SECONDS` makes it longer.
 
+## Locks
+
+Locks of `fcntl` and of `flock` count for all clients of the server, but not for programs on the server itself.
+
+- **The server never waits**, so the client asks again for a program that waits: after 5 ms, then less often, up to every
+  250 ms. Who has waited longest is not always the next. Nothing notices programs that wait for each other for ever.
+- **What the last owner has written is seen** by the next one: writes arrive at the server before a lock is released, and
+  the kernel reads the file again after it was locked. This also counts for programs that append to a file which stays
+  open, but not if another computer has made the file shorter meanwhile.
+- **Both kinds are independent of each other**, as on a local disk: a program can take both. The kernel's 9P client makes
+  one kind of them. So a `flock` there conflicts with either kind here.
+- A mount can have 256 locks at a time. That is a limit of the server, and more give `ENOLCK`.
+
 ## A lost connection
 
 When the server restarts or the network fails, the client connects again, first after 0.1 seconds, then less and less
@@ -106,11 +119,19 @@ often, up to every 10 seconds. Programs wait meanwhile, and then go on. The log 
 - **After 300 seconds**, or `reconnect=S`, programs get `EIO`. The client goes on trying, and all is well again when the
   server is back. With `reconnect=0` the mount ends when the connection is lost.
 - **Programs that wait can be ended**, by `Ctrl+C` too. A signal that a program handles itself has to wait.
+- **Locks are taken again**, before anything else is sent. If somebody else has the lock by then, the file is closed for
+  the program that had it: everything it does with it gives `ESTALE`, also writes that were on their way. It has to open
+  the file again. The log has a line about it.
 
-Known limits: `mkdir`, `symlink`, and creating a file that must not exist yet can report `EEXIST` although it was this
-client that made it, if the connection was lost before the answer came. And a write that the server had begun when the
+Known limits: the server releases locks when it notices that a connection has ended, and does not keep them for the
+client to come back. If somebody else takes a lock and also releases it before this client is there again, nobody
+notices. After a mere failure of the network, the server keeps the locks for up to about two minutes, until it gives up
+the old connection. The client recognizes those as its own.
+
+`mkdir`, `symlink`, and creating a file that must not exist yet can report `EEXIST` although it was this client that
+made it, if the connection was lost before the answer came. And a write that the server had begun when the
 connection broke can still reach the file after a newer one that was sent by the new connection.
 
 ## What is missing
 
-Locks, hard links, extended attributes, `statfs`, and any review of its security.
+Extended attributes, and any review of its security.

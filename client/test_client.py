@@ -17,16 +17,20 @@
   APSIOD=.../bin/apsiod FUSE9P=.../bin/mount.9pfuse [OPTIONS="--no-batch --window=0"] python3 test_client.py
 """
 
+import contextlib
 import errno
+import fcntl
 import os
 import random
 import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unittest
@@ -104,7 +108,36 @@ class SlowAnswers:
             each.close()
 
 
+def program(test, script, *arguments):
+    """A program that uses a mount, as this one could not be ended if the mount hangs."""
+    # Python stops all threads until the new process has closed the files of this one, unless the system does that. If
+    # they are on a mount that waits for a Relay, that would be for ever
+    process = subprocess.Popen([sys.executable, "-c", PROGRAM + textwrap.dedent(script), *arguments], close_fds=False,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE, text=True)
+    for cleanup in (process.stdout.close, process.stdin.close, process.wait, process.kill):
+        test.addCleanup(cleanup)
+    return process
+
+
+PROGRAM = """
+import errno, fcntl, os, signal, struct, sys, time
+
+def say(text):
+    print(text, flush=True)
+
+def is_free(how, *arguments):
+    try:
+        how(*arguments)
+        return True
+    except BlockingIOError:
+        return False
+"""
+NOW = fcntl.LOCK_EX | fcntl.LOCK_NB
+
+
 class Fuse9pTest(test_apsiod.DaemonTestCase):
+
+    second = None
 
     def setUp(self):
         super().setUp()
@@ -171,6 +204,205 @@ class Fuse9pTest(test_apsiod.DaemonTestCase):
         self.assertLess(counts[0], 16, "there has to be a limit")
         self.assertEqual([counts[0] + index for index in range(5)], counts)
         self.assertEqual(b"".join(bytes([index]) * (1020 << 10) for index in range(20)), get(self.there("large")))
+
+    program = program
+
+    def is_free(self, path, how="lockf", *arguments):
+        """Whether another process can lock the file now."""
+        script = "with open(sys.argv[1], 'r+b') as file: say(is_free(fcntl." + how + ", file, " \
+            + ", ".join(str(argument) for argument in (int(NOW), *arguments)) + "))"
+        return self.program(script, path).communicate(timeout=20)[0] == "True\n"
+
+    def two_mounts(self):
+        if not self.second:
+            first = self.mount
+            self.mount_from(self.port, "second")
+            self.second, self.mount = self.mount, first
+        return self.mount, self.second
+
+    def test_free_space(self):
+        here, there = os.statvfs(self.mount), os.statvfs(self.home)
+        for name in ("f_frsize", "f_blocks", "f_files", "f_namemax"):
+            self.assertEqual(getattr(there, name), getattr(here, name), name)
+        self.assertAlmostEqual(there.f_bavail / there.f_blocks, here.f_bavail / here.f_blocks, places=1)
+        self.assertGreaterEqual(here.f_bfree, here.f_bavail)
+
+    def test_hard_links(self):
+        os.mkdir(self.here("d"))
+        put(self.here("one"), b"1")
+        os.link(self.here("one"), self.here("d/two"))
+        self.assertEqual(os.stat(self.here("one")).st_ino, os.stat(self.here("d/two")).st_ino)
+        self.assertEqual([2, 2], [os.stat(self.here(name)).st_nlink for name in ("one", "d/two")])
+        self.assertEqual(os.stat(self.there("one")).st_ino, os.stat(self.there("d/two")).st_ino)
+        put(self.here("d/two"), b"changed")
+        self.assertEqual(b"changed", get(self.here("one")))
+        put(self.here("other"), b"")
+        with self.assertRaises(FileExistsError):
+            os.link(self.here("one"), self.here("other"))
+        with self.assertRaises(PermissionError):
+            os.link(self.here("d"), self.here("directory"))
+        os.unlink(self.here("one"))
+        self.assertEqual(1, os.stat(self.here("d/two")).st_nlink)
+        self.assertEqual(b"changed", get(self.here("d/two")))
+        self.assertFalse(os.path.exists(self.here("one")))
+
+    def test_locks(self):
+        for name in ("lockf", "flock"):
+            for path in ("same", "other"):
+                with self.subTest(name, path=path):
+                    lock = getattr(fcntl, name)
+                    first, second = self.two_mounts() if path == "other" else (self.mount, self.mount)
+                    put(f"{first}/file", b"12345")
+                    time.sleep(REMEMBERED)
+                    with open(f"{first}/file", "r+b") as file:
+                        lock(file, NOW)
+                        self.assertFalse(self.is_free(f"{second}/file", name))
+                        lock(file, fcntl.LOCK_SH)
+                        self.assertFalse(self.is_free(f"{second}/file", name))
+                        lock(file, fcntl.LOCK_UN)
+                        self.assertTrue(self.is_free(f"{second}/file", name))
+                        lock(file, NOW)
+                    if name == "flock":
+                        time.sleep(0.3)  # The kernel tells when a file is closed, but does not wait for the answer
+                    self.assertTrue(self.is_free(f"{second}/file", name), "closed")
+
+    def test_ranges_of_locks(self):
+        first, second = self.two_mounts()
+        put(f"{first}/file", b"1" * 100)
+        time.sleep(REMEMBERED)
+        with open(f"{first}/file", "r+b") as file:
+            fcntl.lockf(file, NOW, 30, 10)
+            fcntl.lockf(file, fcntl.LOCK_UN, 10, 20)
+            fcntl.lockf(file, NOW, 0, 1000)
+            free = [start for start in (0, 9, 10, 19, 20, 29, 30, 39, 40, 999, 1000, 1 << 40)
+                    if self.is_free(f"{second}/file", "lockf", 1, start)]
+            self.assertEqual([0, 9, 20, 29, 40, 999], free)
+            # Who has it? The number of a process makes sense on its own computer only
+            script = """
+                with open(sys.argv[1], "rb") as file:
+                    wanted = struct.pack("hhqqi4x", fcntl.F_WRLCK, 0, 5, 0, 0)
+                    kind, _, start, length, process = struct.unpack("hhqqi4x",
+                                                                    fcntl.fcntl(file, fcntl.F_GETLK, wanted))
+                    say(f"{kind == fcntl.F_WRLCK} {start} {length} {process}")
+                """
+            self.assertEqual(f"True 10 10 {os.getpid()}\n", self.program(script, f"{first}/file").communicate()[0])
+            self.assertEqual("True 10 10 0\n", self.program(script, f"{second}/file").communicate()[0])
+            # As POSIX wants it, whoever closes the file anywhere has no locks of it any more
+            with open(f"{first}/file", "rb"):
+                pass
+            self.assertTrue(self.is_free(f"{second}/file"))
+
+    @unittest.skipIf("--no-ordered" in OPTIONS, "another server may not have a place to keep them apart")
+    def test_both_kinds_of_locks(self):
+        """Some programs take both. That works on a local disk."""
+        put(self.here("file"), b"1")
+        self.assertEqual("True True\n", self.program("""
+            file = open(sys.argv[1], "r+b")
+            say(f"{is_free(fcntl.flock, file, 6)} {is_free(fcntl.lockf, file, 6)}")
+            """, self.here("file")).communicate(timeout=10)[0])
+
+    def test_waiting_for_a_lock(self):
+        first, second = self.two_mounts()
+        put(f"{first}/file", b"1")
+        time.sleep(REMEMBERED)
+        script = """
+            signal.signal(signal.SIGALRM, lambda *_: 1 / 0)
+            with open(sys.argv[1], "r+b") as file:
+                say("go")
+                signal.alarm(int(sys.argv[2]))
+                try:
+                    getattr(fcntl, sys.argv[3])(file, fcntl.LOCK_EX)
+                    say(file.read().decode())
+                except ZeroDivisionError:
+                    say("alarm")
+            """
+        for name in ("lockf", "flock"):
+            with self.subTest(name), open(f"{first}/file", "r+b", buffering=0) as file:
+                getattr(fcntl, name)(file, NOW)
+                file.write(b"1")
+                waiting = [self.program(script, f"{mount}/file", seconds, name)
+                           for mount in (first, second) for seconds in ("1", "0")]
+                for each in waiting:
+                    self.assertEqual("go\n", each.stdout.readline())
+                for each in (waiting[0], waiting[2]):
+                    begin = time.monotonic()
+                    self.assertEqual("alarm\n", each.communicate(timeout=10)[0])
+                    self.assertLess(time.monotonic() - begin, 1.5)
+                victim = self.program(script, f"{second}/file", "0", name)
+                self.assertEqual("go\n", victim.stdout.readline())
+                time.sleep(0.3)
+                victim.kill()
+                self.assertEqual(-signal.SIGKILL, victim.wait(5))
+                file.seek(0)
+                file.write(b"2")
+                for each in (waiting[1], waiting[3]):
+                    self.assertIsNone(each.poll())
+                getattr(fcntl, name)(file, fcntl.LOCK_UN)
+                for each in (waiting[1], waiting[3]):
+                    self.assertEqual("2\n", each.communicate(timeout=10)[0])
+
+    def test_locked_changes_are_seen(self):
+        """Programs of two mounts count together, and append lines to a file."""
+        mounts = self.two_mounts()
+        put(self.there("counter"), b"0000")
+        put(self.there("log"), b"")
+        script = """
+            with open(sys.argv[1] + "/counter", "r+b", buffering=0) as counter:
+                for _ in range(100):
+                    getattr(fcntl, sys.argv[2])(counter, fcntl.LOCK_EX)
+                    counter.seek(0)
+                    number = int(counter.read(4)) + 1
+                    counter.seek(0)
+                    counter.write(b"%04d" % number)
+                    with open(sys.argv[1] + "/log", "ab") as log:
+                        log.write(b"%04d" % number)
+                    getattr(fcntl, sys.argv[2])(counter, fcntl.LOCK_UN)
+            """
+        total = 0
+        for name in ("lockf", "flock"):
+            with self.subTest(name):
+                programs = [self.program(script, mount, name) for mount in mounts * 2]
+                self.assertEqual([""] * 4, [each.communicate(timeout=60)[0] for each in programs])
+                total += 400
+                self.assertEqual(b"%04d" % total, get(self.there("counter")))
+                self.assertEqual(b"".join(b"%04d" % (index + 1) for index in range(total)), get(self.there("log")))
+
+    def test_database(self):
+        """SQLite needs locks, ranges of them too, and the content that the last writer has left."""
+        mounts = self.two_mounts()
+        script = """
+            import sqlite3
+            base = sqlite3.connect(sys.argv[1] + "/base", timeout=50)
+            base.execute("create table if not exists numbers (number integer primary key, name text)")
+            for _ in range(40):
+                with base:
+                    base.execute("begin immediate")
+                    last = base.execute("select count(*) from numbers").fetchone()[0]
+                    base.execute("insert into numbers values (?, ?)", (last, "x" * 100))
+            base.close()
+            """
+        programs = [self.program(script, mount) for mount in mounts * 2]
+        self.assertEqual([""] * 4, [each.communicate(timeout=60)[0] for each in programs])
+        with contextlib.closing(sqlite3.connect(self.there("base"))) as base:
+            self.assertEqual("ok", base.execute("pragma integrity_check").fetchone()[0])
+            self.assertEqual((160, 159), base.execute("select count(*), max(number) from numbers").fetchone())
+
+    def test_appending_to_a_locked_file(self):
+        """It is open all the time, so only the lock tells the kernel how long the file is now."""
+        mounts = self.two_mounts()
+        put(self.there("log"), b"")
+        script = """
+            with open(sys.argv[1] + "/log", "ab", buffering=0) as log:
+                for index in range(100):
+                    fcntl.lockf(log, fcntl.LOCK_EX)
+                    log.write(b"%s%03d" % (sys.argv[2].encode(), index))
+                    fcntl.lockf(log, fcntl.LOCK_UN)
+            """
+        programs = [self.program(script, mount, name) for mount, name in zip(mounts * 2, "abcd")]
+        self.assertEqual([""] * 4, [each.communicate(timeout=60)[0] for each in programs])
+        log = get(self.there("log"))
+        self.assertEqual(sorted(b"%s%03d" % (name, index) for name in (b"a", b"b", b"c", b"d") for index in range(100)),
+                         sorted(log[at:at + 4] for at in range(0, len(log), 4)))
 
     def here(self, name):
         return os.path.join(self.mount, name)
@@ -592,6 +824,7 @@ class Relay:
         self.refuses = threading.Event()
         self.pairs = []
         self.count = 0
+        self.kept = set()
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -619,6 +852,8 @@ class Relay:
             answers.start()
             self.pass_on(client, server, False)
             answers.join()
+            while server in self.kept:
+                time.sleep(0.01)
 
     def pass_on(self, source, target, is_answer):
         try:
@@ -630,7 +865,7 @@ class Relay:
                 target.sendall(data)
         except OSError:
             pass
-        self.end(source, target)
+        self.end(*({source, target} - self.kept))
 
     @staticmethod
     def end(*sockets):
@@ -640,10 +875,18 @@ class Relay:
             except OSError:
                 pass  # The other thread was faster
 
-    def cut(self):
-        for pair in self.pairs:
+    def cut(self, last=True):
+        """End the connections, or only those before the last one."""
+        pairs, self.pairs = (self.pairs, []) if last else (self.pairs[:-1], self.pairs[-1:])
+        for pair in pairs:
+            self.kept.discard(pair[1])
             self.end(*pair)
-        self.pairs = []
+
+    def vanish(self):
+        """As if the network was gone: the client connects again, and the server does not know until cut()."""
+        for client, server in self.pairs:
+            self.kept.add(server)
+            self.end(client)
 
     def close(self):
         self.end(self.listener)
@@ -676,13 +919,7 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         self.mount_from(relay.port, options=options)
         return relay
 
-    def program(self, script, *arguments):
-        """A program that uses the mount, as this one could not be ended if the mount hangs."""
-        program = subprocess.Popen([sys.executable, "-c", "import os, sys, time\n" + script, *arguments],
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE, text=True)
-        for cleanup in (program.stdout.close, program.stdin.close, program.wait, program.kill):
-            self.addCleanup(cleanup)
-        return program
+    program = program
 
     def test_server_starts_again(self):
         self.mount_from(self.port)
@@ -922,10 +1159,13 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
                 os.close(os.dup(late.fileno()))
             relay.refuses.clear()
             end = time.monotonic() + 30
-            while not os.path.exists(self.here("file")):
+            content = None
+            while content is None:  # The kernel can remember for some seconds that the file exists, so read it
                 self.assertLess(time.monotonic(), end)
                 time.sleep(0.1)
-            self.assertEqual(b"1", get(self.here("file")))
+                with contextlib.suppress(OSError):
+                    content = get(self.here("file"))
+            self.assertEqual(b"1", content)
             late.write(b"back")
         self.assertEqual(b"back", get(self.there("late")).strip(b"\0"))
 
@@ -945,6 +1185,160 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         os.rename(self.path("disk"), self.home)
         self.restart()
         self.assertEqual("1\n", program.communicate(timeout=30)[0])
+
+    def test_link_is_not_made_twice(self):
+        relay = self.relay()
+        put(self.here("one"), b"1")
+        with self.assertRaises(FileNotFoundError):
+            os.stat(self.here("two"))
+        linker = self.program("""
+            say("go")
+            input()
+            os.link(sys.argv[1], sys.argv[2])
+            say(os.stat(sys.argv[2]).st_nlink)""", self.here("one"), self.here("two"))
+        self.assertEqual("go\n", linker.stdout.readline())
+        relay.refuses.set()
+        relay.passes = 0
+        relay.loses.set()
+        linker.stdin.write("\n")
+        linker.stdin.flush()
+        time.sleep(1)
+        if HAS_NEWS:  # Else the client asks for more before
+            self.assertTrue(os.path.exists(self.there("two")))
+        relay.cut()
+        relay.refuses.clear()
+        self.assertEqual("2\n", linker.communicate(timeout=20)[0])
+
+    def test_other_names_are_found(self):
+        relay = self.relay()
+        os.mkdir(self.here("d"))
+        put(self.here("one"), b"12345")
+        with open(self.here("one"), "rb", buffering=0) as file:
+            os.link(self.here("one"), self.here("d/two"))
+            os.link(self.here("one"), self.here("three"))
+            os.unlink(self.here("three"))
+            relay.refuses.set()
+            relay.cut()
+            os.unlink(self.there("d/two"))
+            relay.refuses.clear()
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            self.assertEqual(b"12345", file.read(5))
+
+    def is_free_there(self, how):
+        """Whether somebody else can lock the file."""
+        return Fuse9pTest.is_free(self, f"{self.others}/file", how)
+
+    def locked_file(self):
+        self.mount_from(self.port, "others")
+        self.others = self.mount
+        relay = self.relay()
+        put(self.here("file"), b"12345")
+        time.sleep(REMEMBERED)
+        return relay
+
+    def test_locks_are_taken_again(self):
+        relay = self.locked_file()
+        for how in ("lockf", "flock"):
+            for end in (relay.cut, relay.vanish):
+                with self.subTest(how, end=end.__name__), open(self.here("file"), "r+b", buffering=0) as file:
+                    lock = getattr(fcntl, how)
+                    lock(file, NOW)
+                    file.write(b"a")
+                    count = relay.count
+                    end()
+                    file.write(b"b")
+                    while relay.count == count:
+                        time.sleep(0.01)
+                    os.stat(self.here("file"))
+                    self.assertFalse(self.is_free_there(how))
+                    self.assertFalse(Fuse9pTest.is_free(self, self.here("file"), how))
+                    relay.cut(last=False)  # Now the server learns that the old connection has ended
+                    time.sleep(1)
+                    self.assertFalse(self.is_free_there(how))
+                    self.assertEqual(b"345", file.read(3))
+                    lock(file, fcntl.LOCK_UN)
+                    self.assertTrue(self.is_free_there(how))
+
+    def test_locks_after_the_network_was_gone(self):
+        """The server still has the locks of the old connection. A program must not wait for itself."""
+        relay = self.locked_file()
+        with open(self.here("file"), "r+b", buffering=0) as file:
+            fcntl.lockf(file, NOW)
+            relay.vanish()
+            fcntl.lockf(file, fcntl.LOCK_UN)
+            other = self.program("""
+                with open(sys.argv[1], "r+b") as file:
+                    fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    say("got it")
+                """, self.here("file"))
+            time.sleep(1)
+            self.assertIsNone(other.poll(), "neither an error, nor the lock")
+            relay.cut(last=False)
+            self.assertEqual("got it\n", other.communicate(timeout=10)[0])
+
+    def test_lost_lock(self):
+        """Somebody else was faster. What the program writes now would damage the work of the other one."""
+        relay = self.locked_file()
+        with open(self.here("file"), "r+b", buffering=0) as file, open(self.here("file"), "rb", buffering=0) as reader:
+            fcntl.lockf(file, NOW)
+            relay.refuses.set()
+            relay.cut()
+            writer = self.program("""
+                say("go")
+                with open(sys.argv[1], "r+b", buffering=0) as file:
+                    file.write(b"x")
+                say("written")""", self.here("file"))  # It has no lock
+            self.assertEqual("go\n", writer.stdout.readline())
+            other = self.program("""
+                with open(sys.argv[1], "r+b", buffering=0) as file:
+                    fcntl.lockf(file, fcntl.LOCK_EX)
+                    file.write(b"OTHER")
+                    say("locked")
+                    input()
+                """, f"{self.others}/file")
+            self.assertEqual("locked\n", other.stdout.readline())
+            relay.refuses.clear()
+            self.assertEqual("written\n", writer.communicate(timeout=20)[0])
+            for action in (lambda: (file.write(b"mine"), os.fsync(file.fileno())), lambda: fcntl.lockf(file, NOW)):
+                with self.assertRaises(OSError) as raised:
+                    action()
+                self.assertEqual(errno.ESTALE, raised.exception.errno)
+            self.assertEqual(b"xTHER", reader.read(10))
+            self.assertEqual(b"xTHER", get(self.there("file")))
+            other.communicate("\n", timeout=10)
+            fcntl.lockf(file, fcntl.LOCK_UN)
+            try:
+                file.close()
+            except OSError:
+                pass  # The error of the write, if nobody has told it yet
+        with open(self.here("file"), "r+b", buffering=0) as file:
+            fcntl.lockf(file, NOW)
+            file.write(b"mine")
+        self.assertEqual(b"mineR", get(self.there("file")))
+
+    def test_counting_goes_on(self):
+        """Nobody else takes the lock, so nothing is lost if the connection is cut again and again."""
+        relay = self.relay()
+        put(self.here("counter"), b"0000")
+        script = """
+            with open(sys.argv[1], "r+b", buffering=0) as counter:
+                end, count = time.monotonic() + 8, 0
+                while time.monotonic() < end:
+                    fcntl.lockf(counter, fcntl.LOCK_EX)
+                    number = int(os.pread(counter.fileno(), 6, 0)) + 1
+                    os.pwrite(counter.fileno(), b"%06d" % number, 0)
+                    count += 1
+                    fcntl.lockf(counter, fcntl.LOCK_UN)
+            say(count)
+            """
+        programs = [self.program(script, self.here("counter")) for _ in range(3)]
+        while any(program.poll() is None for program in programs):
+            relay.vanish() if random.randrange(2) else relay.cut()
+            time.sleep(random.random() / 2)
+            relay.cut()
+        counts = [int(program.communicate()[0]) for program in programs]
+        self.assertGreater(relay.count, 10)
+        self.assertEqual(sum(counts), int(get(self.there("counter"))), counts)
 
     def test_many_known_files(self):
         relay = self.relay()
