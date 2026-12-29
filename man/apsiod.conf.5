@@ -172,6 +172,16 @@ The services allow 524288 of them, see
 in
 .BR systemd.exec (5).
 If there can not be as many as this number, the daemon does not start.
+.IP
+A client with TLS counts when its certificate was accepted, so nobody can take
+these places without one.
+.TP
+.BI max-clients-per-user: " number"
+For a gateway, see
+.BR forward :
+most connections of one user at a time, by default a quarter of
+.BR max-clients ,
+so that one user can not lock out the others.
 .TP
 .BI memory-mib: " number"
 Most memory for clients and their messages, for all connections together, from

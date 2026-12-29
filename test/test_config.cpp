@@ -341,6 +341,30 @@ TEST(TestConfig, mechanismsAreChecked) {
 }
 
 
+TEST(TestConfig, usersOfAGatewayHaveALimit) {
+	auto const gateway = without(without(without(kValid, "listen: unix"), "share"), "auth") +
+						 "auth: certificate\n"
+						 "forward: /run/apsiod/users\n";
+	auto const limitOf = [](std::string const& text) {
+		auto const config = parseConfig(view(text));
+		return config ? int64{(*config).mostClientsPerUser()} : int64{-1};
+	};
+	EXPECT_EQ(0, limitOf(kLocal));
+	EXPECT_EQ(8, limitOf(gateway));
+	EXPECT_EQ(64, limitOf(gateway + "max-clients: 256\n"));
+	EXPECT_EQ(1, limitOf(gateway + "max-clients: 3\n"));
+	EXPECT_EQ(20, limitOf(gateway + "max-clients-per-user: 20\n"));
+	EXPECT_EQ(32, limitOf(gateway + "max-clients-per-user: 32\n"));
+
+	EXPECT_EQ("'max-clients-per-user': it has no effect if it is more than 'max-clients'",
+			  problemOf(gateway + "max-clients-per-user: 33\n"));
+	EXPECT_EQ("'max-clients-per-user': it has no effect without 'forward': there is one user",
+			  problemOf(std::string{kLocal} + "max-clients-per-user: 2\n"));
+	EXPECT_EQ("line 4: 'max-clients-per-user': it is not a number in the valid range",
+			  problemOf(std::string{kLocal} + "max-clients-per-user: 0\n"));
+}
+
+
 TEST(TestConfig, pathsAreAbsolute) {
 	EXPECT_EQ("line 8: 'tls-key': it has to be an absolute path",
 			  problemOf(without(kValid, "tls-key") + "tls-key: server.key\n"));

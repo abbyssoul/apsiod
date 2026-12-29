@@ -408,6 +408,7 @@ Daemon::listen(Config const& config, DialString const& endpoint, Optional<int> i
 	apsio::Server::Config settings{};
 	settings.authPolicy		= policy.moveResult();
 	settings.maxConnections = config.maxClients;
+	settings.maxConnectionsPerUser = config.mostClientsPerUser();
 	settings.maxFids		= MaxFids;
 	settings.logsMessages	= config.logLevel == apsio::LogLevel::Debug;
 	settings.forwardTo		= toString(config.forwardTo);

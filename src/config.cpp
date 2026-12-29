@@ -152,6 +152,9 @@ struct Reader {
 		if (key.equals("max-clients")) {
 			return readNumber(value, uint32{1}, Config::MostClients, config.maxClients);
 		}
+		if (key.equals("max-clients-per-user")) {
+			return readNumber(value, uint32{1}, Config::MostClients, config.maxClientsPerUser);
+		}
 		if (key.equals("memory-mib")) {
 			return readNumber(value, MinMemoryMiB, MaxMemoryMiB, config.memoryMiB);
 		}
@@ -394,6 +397,14 @@ findMismatch(Config const& config) noexcept {
 					   .reason = "it has no effect with 'forward': set it for the daemons of the users"};
 	}
 
+	if (config.maxClientsPerUser && !config.isGateway()) {
+		return Problem{.key	   = "max-clients-per-user",
+					   .reason = "it has no effect without 'forward': there is one user"};
+	}
+	if (config.maxClientsPerUser && *config.maxClientsPerUser > config.maxClients) {
+		return Problem{.key = "max-clients-per-user", .reason = "it has no effect if it is more than 'max-clients'"};
+	}
+
 	if (config.telemetryInterval && !config.telemetry) {
 		return Problem{.key = "telemetry-interval", .reason = "it has no effect without 'telemetry'"};
 	}
@@ -455,6 +466,15 @@ Collector::name() const {
 
 	return std::format("{}.{}.{}.{}:{}", address >> 24, (address >> 16) & 0xff, (address >> 8) & 0xff, address & 0xff,
 					   port);
+}
+
+
+uint32
+Config::mostClientsPerUser() const noexcept {
+	if (!isGateway()) {
+		return 0;
+	}
+	return maxClientsPerUser ? *maxClientsPerUser : std::max(maxClients / 4, uint32{1});
 }
 
 

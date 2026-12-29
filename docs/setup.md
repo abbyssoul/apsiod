@@ -98,6 +98,8 @@ sudo systemctl enable --now apsiod-user@alice.socket apsiod-user@bob.socket
 - **Logs:** `journalctl -u apsiod-gateway` shows who connects, and `journalctl -u apsiod-user@alice` the rest.
 - **Speed:** the gateway hands each connection over to the daemon of its user. The log says so. If the two are of versions
   that do not fit together, it copies all data, so restart both after an update.
+- **Limits:** a user can have a quarter of the `max-clients` of the gateway, so nobody can lock out the others. Set
+  `max-clients-per-user` if users need more. Each mount takes one, and `users.conf` has a `max-clients` too.
 - **Changed settings:** restart `apsiod-gateway`, or `apsiod-user@alice.service`. Clients have to mount again.
 
 Nothing else may run as the account `apsiod`. The daemons of users trust it to have checked who a client is.
@@ -184,6 +186,16 @@ The system has only 1842 MiB of memory left: no more clients than 100000 for now
 A client whose connection is closed gets an error for what it was doing, and what it was writing may be written in part.
 So this is for emergencies: if it happens, lower `max-clients` or `memory-mib`, or add memory. `memory-mib` alone can not
 prevent it, as [the kernel needs memory for each client too](load-test-monitoring.md#6-100000-clients-that-write-at-once-need-too-much-memory).
+
+### Clients without a certificate
+
+They take no place of `max-clients`: only a client whose certificate was accepted does. Those who begin to connect and
+then stay silent can only make others wait, as a sixteenth of `memory-mib` limits how many handshakes go on at a time.
+On the internet, let a firewall limit how many connections one address can begin, such as this rule of nftables:
+
+```
+tcp dport 5640 ct state new meter apsiod { ip saddr limit rate over 20/second burst 100 packets } drop
+```
 
 ### More than some 100,000 clients
 

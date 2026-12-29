@@ -764,6 +764,21 @@ class GatewayTest(DaemonTestCase):
         self.assertTrue(os.path.exists(self.socket))
         self.stop(gateway)
 
+    def test_places_are_for_all_users(self):
+        """One user can have a quarter of them, and whoever has no certificate has none."""
+        self.start(self.user_settings(), "user", self.listening)
+        gateway = self.start(self.gateway_settings(max_clients=8), "gateway")
+        for _ in range(16):
+            stranger = socket.create_connection(("127.0.0.1", self.port))
+            self.addCleanup(stranger.close)
+        with self.connect_tls() as first, self.connect_tls() as second:
+            first.attach("home")
+            second.attach("home")
+            with self.assertRaises((OSError, EOFError)):
+                with self.connect_tls() as third:
+                    third.attach("home")
+            self.wait_for_log(gateway, f"user '{USER.pw_name}' has too many")
+
     def test_daemon_of_the_user_restarts(self):
         user = self.start(self.user_settings(), "user", self.listening)
         self.start(self.gateway_settings(), "gateway")

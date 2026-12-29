@@ -101,6 +101,7 @@ struct Config {
 	Solace::StringView forwardTo;  //!< Directory with a socket for each user, if this is a gateway
 
 	Solace::uint32 maxClients{32};
+	Solace::Optional<Solace::uint32> maxClientsPerUser;	 //!< "max-clients-per-user": see mostClientsPerUser
 	Solace::uint32 memoryMiB{256};
 	Solace::Optional<Solace::uint32> reserveMiB;  //!< "reserve-mib": MemoryGuard::defaultReserve if it is not given
 
@@ -113,6 +114,10 @@ struct Config {
 	Solace::Optional<Solace::uint16> telemetryInterval;	 //!< "telemetry-interval": also in telemetry, if that is given
 
 	bool isGateway() const noexcept { return !forwardTo.empty(); }
+
+	/// Connections that one user can have at a gateway: by default a quarter of all, so that nobody can lock out
+	/// others. A daemon that serves files has only one user, and no such limit: 0.
+	Solace::uint32 mostClientsPerUser() const noexcept;
 };
 
 
