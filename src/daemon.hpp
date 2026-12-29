@@ -86,7 +86,8 @@ public:
 	Daemon& operator= (Daemon const&) = delete;
 
 	/// Serve until SIGTERM or SIGINT. SIGHUP reads the certificates again.
-	void run();
+	/// @param signals Made before the log, and so before any thread.
+	void run(Signals const& signals);
 
 private:
 	apsio::Result<void> makeServer();

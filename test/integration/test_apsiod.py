@@ -599,6 +599,25 @@ class ServeTest(DaemonTestCase):
         self.wait_for_log(daemon, "read again")
         self.connect_unix().connection.close()
 
+    def test_signals_while_it_starts(self):
+        """They wait until it serves, and never end it. A pipe as the configuration holds up the start."""
+        ordinary = self.configure(self.local_settings(), "ordinary.conf")
+        pipe = self.path("pipe.conf")
+        os.mkfifo(pipe)
+        os.chmod(pipe, 0o644)
+        with open(self.path("log-pipe"), "w+", encoding="utf-8") as log:
+            daemon = subprocess.Popen([DAEMON, "--config", pipe], stdout=log, stderr=log, **as_user())
+            daemon.log = log
+            self.addCleanup(self.kill, daemon)
+            with open(ordinary, "rb") as source, open(pipe, "wb") as settings:  # Waits until the daemon reads
+                daemon.send_signal(signal.SIGHUP)
+                time.sleep(0.1)
+                self.assertIsNone(daemon.poll())
+                settings.write(source.read())
+            self.wait_for_log(daemon, "read again")
+            self.connect_unix().connection.close()
+            self.stop(daemon)
+
     @staticmethod
     def count_threads(daemon):
         return len(os.listdir(f"/proc/{daemon.pid}/task"))

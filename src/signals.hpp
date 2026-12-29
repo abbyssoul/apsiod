@@ -37,7 +37,8 @@ void blockAllSignals() noexcept;
 /**
  * The signals that tell the daemon what to do: SIGTERM and SIGINT to stop, and SIGHUP to read the certificates again.
  * They wait until somebody asks for them. For that, no thread may take them: this blocks them for the one that makes
- * it, and for those that it starts later. From then on, the whole process ignores SIGPIPE.
+ * it, and for those that it starts later. So make it before any other thread. From then on, the whole process ignores
+ * SIGPIPE.
  */
 class Signals {
 public:

@@ -435,8 +435,7 @@ Daemon::listen(Config const& config, DialString const& endpoint, Optional<int> i
 
 
 void
-Daemon::run() {
-	auto const signals = Signals{};
+Daemon::run(Signals const& signals) {
 	if (_isGateway) {
 		_log.info("Passing connections to the daemons of users");
 	} else {

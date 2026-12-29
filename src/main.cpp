@@ -16,6 +16,7 @@
 #include "config.hpp"
 #include "daemon.hpp"
 #include "log.hpp"
+#include "signals.hpp"
 
 #include <clime/parser.hpp>
 
@@ -77,6 +78,13 @@ readFile(StringView configFile, apsiod::Log& log) {
 /// @return Exit code of the process. The service is not started again after EX_CONFIG, as that would not help.
 int
 serve(StringView path, bool checksOnly) {
+	// Before any thread starts, as each inherits what is blocked. One that blocks signals itself does it too late: a
+	// signal in between ends the daemon. A check can be interrupted.
+	auto signals = std::optional<apsiod::Signals>{};
+	if (!checksOnly) {
+		signals.emplace();
+	}
+
 	auto	   log	= apsiod::Log{};
 	auto const text = readFile(path, log);
 	if (!text) {
@@ -101,7 +109,7 @@ serve(StringView path, bool checksOnly) {
 	if (checksOnly) {
 		std::cout << path << ": no problems found\n";
 	} else {
-		(*daemon)->run();
+		(*daemon)->run(*signals);
 	}
 
 	return EXIT_SUCCESS;
