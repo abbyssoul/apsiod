@@ -585,6 +585,43 @@ class Fuse9pTest(MountTestCase):
                     os.fsync(file.fileno())
                     self.assertEqual(bytes([9 + turn % 20 * 10]) * size, get(self.there("f"))[1:size + 1], (size, turn))
 
+    def test_removed_while_open(self):
+        """Programs do this with temporary files, and others can do it too."""
+        for index, remove in enumerate((lambda: os.unlink(self.here("temporary")),
+                                        lambda: os.unlink(self.there("temporary")),
+                                        lambda: os.rename(self.here("other"), self.here("temporary")))):
+            with self.subTest(index), open(self.here("temporary"), "w+b", buffering=0) as file:
+                put(self.here("other"), b"other")
+                file.write(b"content")
+                inode = os.fstat(file.fileno()).st_ino
+                remove()
+                time.sleep(REMEMBERED)
+                for size in (7, 10):
+                    found = os.fstat(file.fileno())
+                    self.assertEqual((inode, size, 0), (found.st_ino, found.st_size, found.st_nlink))
+                    file.write(b"abc")
+                self.assertEqual(b"contentabcabc", os.pread(file.fileno(), 100, 0))
+                os.ftruncate(file.fileno(), 3)
+                self.assertEqual((3, b"con"), (os.fstat(file.fileno()).st_size, os.pread(file.fileno(), 100, 0)))
+                os.fchmod(file.fileno(), 0o600)
+                os.utime(file.fileno(), (5, 6))
+                found = os.fstat(file.fileno())
+                self.assertEqual((0o600, 6), (stat.S_IMODE(found.st_mode), found.st_mtime))
+                os.fsync(file.fileno())
+        self.assertEqual(b"other", get(self.here("temporary")))
+
+    def test_removed_while_others_have_it_open(self):
+        """The one whose fid is used for the attributes can close it at any time."""
+        path = self.here("shared")
+        put(path, b"content")
+        files = [open(path, "rb", buffering=0) for _ in range(4)]
+        os.unlink(path)
+        while files:
+            self.assertEqual(7, os.fstat(files[-1].fileno()).st_size)
+            files.pop(0).close()
+            for file in files:
+                self.assertEqual(7, os.fstat(file.fileno()).st_size)
+
     def test_symbolic_links(self):
         os.mkdir(self.here("d"))
         put(self.here("d/file"), b"1")

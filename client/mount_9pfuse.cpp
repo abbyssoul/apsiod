@@ -1067,6 +1067,8 @@ struct OpenFile {
 	uint32_t flags{O_RDONLY};  ///< To open it again
 	bool     isUnsafe{false};  ///< The server may have lost what was written
 	bool     isLockLost{false};  ///< Somebody else may have got a lock of it. The server does not know the fid then
+	size_t   uses{0};          ///< Requests that would harm another file if it had this fid
+	bool     isClosing{false};  ///< Once there are none
 	uint64_t number{++lastNumber};  ///< Never used again, unlike the address
 
 	static inline uint64_t lastNumber{0};
@@ -1358,7 +1360,7 @@ bool readAttributes(Response& response, Node& node, uint64_t since) {
 	node.attributes = attributes;
 	node.kernelSize = std::min(node.kernelSize, attributes.st_size);
 	if (attributes.isWatched) node.isWatched = true;
-	node.until = timeLimit(node, since);
+	node.until = attributes.st_nlink > 0 ? timeLimit(node, since) : Clock::time_point{};  // The server tells no news then
 	return true;
 }
 
@@ -1622,6 +1624,8 @@ bool releaseAnyLock(OpenFile* file, std::function<void()> done);
 
 void closeFile(OpenFile* file) {
 	onceWritten(*file->node, [=] {
+		file->isClosing = file->uses > 0;
+		if (file->isClosing) return;
 		// The server would do that with the clunk. But that gets lost with a connection, and then it keeps the locks
 		auto const goOn = [=] { closeFile(file); };
 		if (releaseAnyLock(file, goOn)) return;
@@ -1777,6 +1781,39 @@ void forgetMulti(fuse_req_t request, size_t count, fuse_forget_data* forgets) {
 	fuse_reply_none(request);
 }
 
+/// One that the server has open, for writing if there is such a one, or null
+OpenFile* openOf(Node const& node) {
+	OpenFile* result = nullptr;
+	for (auto* const file : openFiles) {
+		if (file->node != &node || file->isLockLost || file->isClosing) continue;
+		result = file;
+		if ((file->flags & O_ACCMODE) != O_RDONLY) break;
+	}
+	return result;
+}
+
+/// Send requests about the attributes of a file, that 'make' makes for a fid. If the last name of the file was removed,
+/// the server only knows it for the fids that have it open.
+void sendAbout(Node* node, std::function<std::vector<Request>(uint32_t fid)> const& make, Done const& done) {
+	auto const sendOpen = [=](OpenFile* file) {
+		++file->uses;
+		server->send(make(file->fid), [=](Responses& responses) {
+			done(responses);
+			if (--file->uses == 0 && file->isClosing) closeFile(file);
+		});
+	};
+	if (node->attributes.st_nlink == 0) {
+		if (auto* const file = openOf(*node)) {
+			sendOpen(file);
+			return;
+		}
+	}
+	server->send(make(node->fid), [=](Responses& responses) {
+		auto* const file = responses[0].error() == ENOENT ? openOf(*node) : nullptr;
+		file ? sendOpen(file) : done(responses);
+	});
+}
+
 void getattr(Question const& request, fuse_ino_t inode, fuse_file_info*) {
 	std::lock_guard lock{state};
 	auto* node = nodeOf(inode);
@@ -1789,7 +1826,10 @@ void getattr(Question const& request, fuse_ino_t inode, fuse_file_info*) {
 		return;
 	}
 	onceWritten(*node, [=] {
-		server->send(together(getAttrAndWatch(node->fid)), [=, since = changeCount](Responses& responses) {
+		auto const make = [node](uint32_t fid) {
+			return together(fid == node->fid ? getAttrAndWatch(fid) : getAttr(fid));
+		};
+		sendAbout(node, make, [=, since = changeCount](Responses& responses) {
 			if (!readAttributes(responses[0], *node, since)) {
 				fuse_reply_err(request, responses[0].error() ? responses[0].error() : EIO);
 				return;
@@ -1819,13 +1859,16 @@ void setattr(Question const& request, fuse_ino_t inode, struct stat* wanted, int
 	auto const change = [=] {
 		++node->changes;
 		changed(*node);
-		auto setAttr = Request{SetAttr};
-		setAttr.add(node->fid).add(valid).add(uint32_t{asked.st_mode & 07777}).add(uint32_t{asked.st_uid})
-			.add(uint32_t{asked.st_gid}).add(static_cast<uint64_t>(asked.st_size));
-		for (auto const& time : {asked.st_atim, asked.st_mtim}) {
-			setAttr.add(static_cast<uint64_t>(time.tv_sec)).add(static_cast<uint64_t>(time.tv_nsec));
-		}
-		server->send(together(setAttr, getAttrAndWatch(node->fid)), [=, since = changeCount](Responses& responses) {
+		auto const make = [=](uint32_t fid) {
+			auto setAttr = Request{SetAttr};
+			setAttr.add(fid).add(valid).add(uint32_t{asked.st_mode & 07777}).add(uint32_t{asked.st_uid})
+				.add(uint32_t{asked.st_gid}).add(static_cast<uint64_t>(asked.st_size));
+			for (auto const& time : {asked.st_atim, asked.st_mtim}) {
+				setAttr.add(static_cast<uint64_t>(time.tv_sec)).add(static_cast<uint64_t>(time.tv_nsec));
+			}
+			return together(std::move(setAttr), fid == node->fid ? getAttrAndWatch(fid) : getAttr(fid));
+		};
+		sendAbout(node, make, [=, since = changeCount](Responses& responses) {
 			if (int const error = responses[0].error()) {
 				fuse_reply_err(request, error);
 			} else if (!readAttributes(responses[1], *node, since)) {
