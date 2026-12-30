@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -810,6 +811,12 @@ public:
 		return std::exchange(_asked->request, nullptr);
 	}
 
+	/// The thread that waits, or 0 if it does not any more
+	pid_t asker() const {
+		std::lock_guard lock{state};
+		return _asked->request ? fuse_req_ctx(_asked->request)->pid : 0;
+	}
+
 	/// Whether a signal has come for the program, whatever it does with it
 	bool isInterrupted() const {
 		std::lock_guard lock{state};
@@ -1032,11 +1039,13 @@ struct Node {
 	bool isWriting() const { return !writes.empty() || !laterWrites.empty(); }
 	std::deque<std::pair<Question, size_t>> held;  ///< Those of them that a program still waits for, and their sizes
 	unsigned    changes{0};   ///< Counts what makes data that was read before useless
+	unsigned    ownChanges{0};  ///< Counts those by programs of this mount, which the kernel knows first
 	int         error{0};     ///< Of a write that was already reported as done
 	std::vector<Place> places;  ///< To find it again on a new connection, the last one first. Hard links are others
 	std::vector<HeldLock> locks;
 	bool        wasLocked{false};  ///< By a program of this mount
 	off_t       kernelSize{0};  ///< The kernel knows that the file is at least this long, see refreshLocked()
+	off_t       kernelMost{0};  ///< The kernel can believe that it is this long, see correctSize()
 	bool        isStale{false};       ///< It was not found again, so the server does not know the fid
 	Clock::time_point wroteAt{};      ///< When the server confirmed a write that was not synced since
 	Clock::time_point unsafeUntil{};  ///< The server may have lost such a write
@@ -1352,13 +1361,19 @@ bool readAttributes(Response& response, Attributes& to) {
 	return !response.isShort();
 }
 
+/// They are what the kernel is told next, but it does not have to use them.
+void setAttributes(Node& node, struct stat const& attributes) {
+	node.attributes = attributes;
+	node.kernelSize = std::min(node.kernelSize, attributes.st_size);
+	node.kernelMost = std::max(node.kernelMost, attributes.st_size);
+}
+
 /// Take the attributes of a known node, that were asked for at 'since'. The number of a file never changes: nodes are
 /// found by it, so with another one, a node would be deleted that is still in use.
 bool readAttributes(Response& response, Node& node, uint64_t since) {
 	Attributes attributes;
 	if (!readAttributes(response, attributes) || attributes.st_ino != node.attributes.st_ino) return false;
-	node.attributes = attributes;
-	node.kernelSize = std::min(node.kernelSize, attributes.st_size);
+	setAttributes(node, attributes);
 	if (attributes.isWatched) node.isWatched = true;
 	node.until = attributes.st_nlink > 0 ? timeLimit(node, since) : Clock::time_point{};  // The server tells no news then
 	return true;
@@ -1539,7 +1554,7 @@ Node* remember(uint32_t fid, Attributes const& attributes, uint64_t since) {
 		setAwake(*node, fid);
 		node->isWatched = attributes.isWatched;
 	}
-	node->attributes = attributes;
+	setAttributes(*node, attributes);
 	node->until = timeLimit(*node, since);
 	++node->lookups;
 	return node;
@@ -1642,8 +1657,150 @@ void replyOpened(Question const& request, OpenFile* file, fuse_file_info const& 
 	if (fuse_reply_open(request, &info) != 0) closeFile(file);
 }
 
+// ---- Files that got shorter -----------------------------------------------------------------------------------------
+//
+// The kernel reads and appends up to the size that it knows. This program can tell it that a file is longer, but not
+// that it is shorter: it only believes that as an answer to a question of its own, and only if nothing else was told
+// about the file meanwhile. So somebody has to ask before a program gets a lock. It is another process: if this one
+// is killed while a thread of it waits for the mount, it can never end, and all that use the mount hang. The other
+// process does not have the connection to the kernel open, so that ends with this one. It looks for a name that
+// nobody else finds, as the file can have been renamed or removed.
+
+constexpr char MeasuredName[] = ".mount.9pfuse-measured";
+
+struct Measured {
+	uint64_t number;  ///< Of the question
+	int      error;
+	uint64_t inode;
+	off_t    size;    ///< As the kernel knows it now
+};
+
+/// The file that the other process asks for
+struct Measuring {
+	uint64_t inode;
+	unsigned ownChanges;  ///< When its attributes were read
+	off_t    size{-1};    ///< The latest answer: others can have changed it since
+};
+std::optional<Measuring> measuring;
+pid_t    measurer{0};         ///< The other process, or 0 if there is none
+int      measurerSocket{-1};  ///< This and the numbers are only used by the thread of refreshLocked()
+uint64_t measureNumber{0};
+uint64_t measuredNumber{0};
+
+/// The other process. The socket ends when this one does.
+[[noreturn]] void measure(int channel, std::string const& path) {
+	// Above all, not the connection to the kernel
+	if (dup2(channel, 0) != 0 || close_range(3, ~0U, 0) != 0 || chdir("/") != 0) _exit(1);
+	uint64_t number;
+	while (recv(0, &number, sizeof(number), 0) == sizeof(number)) {
+		struct statx found{};
+		// Only the lookup asks this program. Then it is what the kernel knows
+		bool const isFound = statx(AT_FDCWD, path.c_str(), AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW,
+				STATX_SIZE | STATX_INO, &found) == 0;
+		Measured const answer{number, isFound ? 0 : errno, found.stx_ino, static_cast<off_t>(found.stx_size)};
+		if (send(0, &answer, sizeof(answer), MSG_NOSIGNAL) != sizeof(answer)) break;
+	}
+	_exit(0);
+}
+
+/// Before there are other threads. Without it, all goes on as well as it can.
+void startMeasuring(std::string const& mountPoint) {
+	int channel[2];
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel) != 0) {
+		report("can not learn when locked files get shorter", LOG_WARNING);
+		return;
+	}
+	auto const path = mountPoint + "/" + MeasuredName;
+	auto const process = fork();
+	if (process == 0) measure(channel[1], path);
+	close(channel[1]);
+	if (process < 0) {
+		close(channel[0]);
+		report("can not learn when locked files get shorter", LOG_WARNING);
+		return;
+	}
+	// Whoever makes a file in the root of the mount keeps it waiting, for as long as the server is away
+	timeval const limit{2, 0};
+	setsockopt(channel[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+	measurerSocket = channel[0];
+	measurer = process;
+}
+
+/// Answer the other process. A program that changes the file at this moment knows its size better.
+void replyMeasured(Question const& request) {
+	auto const found = measuring ? nodes.find(measuring->inode) : nodes.end();
+	auto* const node = found == nodes.end() ? nullptr : found->second;
+	if (!node || node->isWriting() || node->ownChanges != measuring->ownChanges) {
+		fuse_reply_err(request, ENOENT);
+		return;
+	}
+	fuse_entry_param entry{};
+	entry.ino = reinterpret_cast<fuse_ino_t>(node);
+	entry.attr = node->attributes;
+	measuring->size = node->attributes.st_size;
+	++node->lookups;
+	fuse_reply_entry(request, &entry);
+}
+
+/// Have the other process ask, without the lock of 'state'. Returns what it saw, if it was in time.
+std::optional<Measured> askMeasurer() {
+	auto const number = ++measureNumber;
+	Measured answer{};
+	while (measuredNumber + 1 < number) {  // It was too slow the last time
+		if (recv(measurerSocket, &answer, sizeof(answer), MSG_DONTWAIT) != sizeof(answer)) break;
+		measuredNumber = answer.number;
+	}
+	if (measuredNumber + 1 < number) {
+		--measureNumber;
+		return {};
+	}
+	if (send(measurerSocket, &number, sizeof(number), MSG_NOSIGNAL) == sizeof(number)) {
+		auto const size = recv(measurerSocket, &answer, sizeof(answer), 0);
+		if (size == sizeof(answer)) {
+			measuredNumber = number;
+			return answer;
+		}
+		if (size < 0 && (errno == EAGAIN || errno == EINTR)) return {};
+	}
+	report("can not learn any more when locked files get shorter: the process for that has ended", LOG_WARNING);
+	close(measurerSocket);
+	std::lock_guard lock{state};
+	waitpid(measurer, nullptr, WNOHANG);
+	measurer = 0;
+	return {};
+}
+
+/// Have the kernel learn that a file is shorter than it may believe. Returns whether it knows the size now.
+bool correctSize(std::unique_lock<std::recursive_mutex>& lock, uint64_t inode, unsigned ownChanges) {
+	if (measurer == 0) return false;
+	measuring = Measuring{inode, ownChanges};
+	bool isRight = false;
+	// A program that opens the file or writes at the same moment can make the kernel ignore the answer
+	for (int attempt = 0; attempt < 3 && !isRight && measurer != 0; ++attempt) {
+		lock.unlock();
+		auto const answer = askMeasurer();
+		if (answer && !answer->error) {  // Or the kernel would remember the file for that name
+			fuse_lowlevel_notify_inval_entry(session, FUSE_ROOT_ID, MeasuredName, sizeof(MeasuredName) - 1);
+		}
+		lock.lock();
+		if (!answer || answer->error) break;
+		isRight = answer->inode == inode && answer->size == measuring->size;
+	}
+	auto const size = std::exchange(measuring, {})->size;
+	auto const found = nodes.find(inode);
+	if (isRight && found != nodes.end() && found->second && found->second->ownChanges == ownChanges
+			&& found->second->attributes.st_size == size) {
+		found->second->kernelSize = found->second->kernelMost = size;
+	}
+	return isRight;
+}
+
 void lookup(Question const& request, fuse_ino_t parent, char const* name) {
 	std::lock_guard lock{state};
+	if (measurer != 0 && parent == FUSE_ROOT_ID && request.asker() == measurer) {
+		replyMeasured(request);
+		return;
+	}
 	auto& directory = *nodeOf(parent);
 	touch(directory);
 	if (hasKnownNames(directory) && directory.names->find(name) == directory.names->end()) {
@@ -1858,6 +2015,7 @@ void setattr(Question const& request, fuse_ino_t inode, struct stat* wanted, int
 	}
 	auto const change = [=] {
 		++node->changes;
+		++node->ownChanges;
 		changed(*node);
 		auto const make = [=](uint32_t fid) {
 			auto setAttr = Request{SetAttr};
@@ -2035,6 +2193,7 @@ void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 		if (isTruncated) {
 			changed(*node);
 			++node->changes;
+			++node->ownChanges;
 		}
 		auto* file = newOpenFile(node, server->newFid());
 		file->flags = static_cast<uint32_t>(opened.flags & (O_ACCMODE | O_DIRECT));
@@ -2184,7 +2343,9 @@ void writeFile(Question const& request, fuse_ino_t inode, char const* data, size
 	auto& file = *reinterpret_cast<OpenFile*>(info->fh);
 	file.hasWritten = true;
 	node->kernelSize = std::max(node->kernelSize, offset + static_cast<off_t>(size));
+	node->kernelMost = std::max(node->kernelMost, offset + static_cast<off_t>(size));
 	++node->changes;
+	++node->ownChanges;
 	changed(*node);
 	auto const at = static_cast<uint64_t>(offset);
 	node->laterWrites.push_back({at, size, together(std::move(Request{Write}.add(file.fid).add(at)
@@ -2685,7 +2846,10 @@ size_t wantingLocks{0};         ///< At most so many locks are not taken again y
 struct Refreshing {
 	Question   request;  ///< It is answered when that is done
 	fuse_ino_t inode;
-	off_t      size;     ///< How long the file is now, or 0 if the kernel knows that
+	off_t      size;     ///< How long the file is now, or 0 if the kernel knows that it is as long
+	bool       isShorter;  ///< Than the kernel may believe
+	uint64_t   number;     ///< Of the file at the server
+	unsigned   ownChanges;  ///< When its size was read
 };
 std::deque<Refreshing> toRefresh;
 std::condition_variable_any refreshWork;
@@ -2897,12 +3061,15 @@ void takeLock(LockWait const& wait, OpenFile const& file, Response& response, ui
 	}
 	++node.changes;
 	off_t size = 0;
+	bool isShorter = false;
 	if (!node.isWriting() && readAttributes(response, node, since)) {
+		isShorter = node.attributes.st_size < node.kernelMost;
 		if (node.attributes.st_size > node.kernelSize) size = node.kernelSize = node.attributes.st_size;
 	} else {
 		changed(node);
 	}
-	toRefresh.push_back({wait.request, reinterpret_cast<fuse_ino_t>(&node), size});
+	toRefresh.push_back({wait.request, reinterpret_cast<fuse_ino_t>(&node), size, isShorter, node.attributes.st_ino,
+			node.ownChanges});
 	refreshWork.notify_all();
 }
 
@@ -3122,14 +3289,23 @@ void askForWantingLocks() {
 	std::unique_lock lock{state};
 	while (true) {
 		refreshWork.wait(lock, [] { return !toRefresh.empty(); });
-		auto const [request, inode, size] = toRefresh.front();
+		auto const [request, inode, size, isShorter, number, ownChanges] = toRefresh.front();
 		toRefresh.pop_front();
+		if (isShorter) {
+			lock.unlock();
+			fuse_lowlevel_notify_inval_inode(session, inode, 0, 0);
+			lock.lock();
+			if (correctSize(lock, number, ownChanges)) {
+				fuse_reply_err(request, 0);
+				continue;
+			}
+		}
 		lock.unlock();
 		// The kernel has to know the size before the program goes on. To append, it does not ask for a new one. And an
 		// answer to 'stat' is given to the program, but not used by the kernel, if this function is called for another
 		// program meanwhile: then the kernel finds nothing to read in a file that was empty. Storing the last byte makes
 		// the size larger. It is not the real one, but the kernel forgets it again at once. Never store it if the size
-		// is known: others with a shared lock could read it. Nothing makes the size smaller, but reading asks for it
+		// is known: others with a shared lock could read it. For files that got shorter, see correctSize()
 		if (size > 0) {
 			char last = 0;
 			fuse_bufvec data = FUSE_BUFVEC_INIT(1);
@@ -3309,7 +3485,7 @@ void recoverNodes(std::shared_ptr<Recovery> const& plan) {
 				server->drop(fid);  // Another file has the name now
 				return;
 			}
-			same->attributes = attributes;
+			setAttributes(*same, attributes);
 			same->isWatched = attributes.isWatched;
 			same->isStale = false;
 		}, recoverNodes);
@@ -3721,6 +3897,10 @@ int main(int argc, char** argv) {
 	if (config.fake) return 0;
 	nodes[root.attributes.st_ino] = &root;
 
+	std::error_code failure;
+	auto const mountPoint = std::filesystem::canonical(config.target, failure);
+	if (failure) return fail("can not find the directory to mount at");
+
 	auto const operations = allOperations();
 	auto fuseOptions = mountOptions(config, settings);
 	char dash[] = "-o";
@@ -3729,6 +3909,7 @@ int main(int argc, char** argv) {
 	session = fuse_session_new(&fuseArguments, &operations, sizeof(operations), nullptr);
 	if (!session || fuse_session_mount(session, config.target) != 0) return fail("can not mount");
 	fuse_daemonize(settings.foreground);
+	startMeasuring(mountPoint);
 	std::thread{receive, std::cref(settings)}.detach();
 	std::thread{supervise}.detach();
 	std::thread{retryLocks}.detach();

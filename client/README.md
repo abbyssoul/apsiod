@@ -108,8 +108,13 @@ Locks of `fcntl` and of `flock` count for all clients of the server, but not for
 - **The server never waits**, so the client asks again for a program that waits: after 5 ms, then less often, up to every
   250 ms. Who has waited longest is not always the next. Nothing notices programs that wait for each other for ever.
 - **What the last owner has written is seen** by the next one: writes arrive at the server before a lock is released, and
-  the kernel reads the file again after it was locked, and asks for its size each time. This also counts for programs that append to a file which stays
-  open, but not if another computer has made the file shorter meanwhile.
+  the kernel reads the file again after it was locked, and asks for its size each time. This also counts for programs that
+  append to a file which stays open, whether others have made it longer or shorter meanwhile.
+- **A second process** of the client learns when a locked file got shorter, as only an answer to a question makes the
+  kernel believe that. It asks for the name `.mount.9pfuse-measured` in the root of the mount, which nobody else finds. If
+  it is killed, the log has a line about it, and programs that append to a file which others shorten can write behind its
+  end, until it is mounted again. The same can happen while another program of this mount writes to the file without a
+  lock, or while the server takes longer than 2 seconds to make or remove a file in the root of the mount.
 - **Both kinds are independent of each other**, as on a local disk: a program can take both. The kernel's 9P client makes
   one kind of them. So a `flock` there conflicts with either kind here.
 - A mount can have 256 locks at a time. That is a limit of the server, and more give `ENOLCK`.

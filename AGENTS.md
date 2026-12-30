@@ -59,6 +59,9 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
 - The kernel can miss a new size of a file: it ignores the answer to `stat` for itself if `notify_inval_inode` comes in
   between, and then reads nothing. So it gets the size before a lock is granted, and remembers no attributes of files that
   were locked. SQLite failed in one of 40 runs. `test_growing_while_others_lock` finds it within a second.
+- Only an answer to the kernel's own question makes a file shorter for it. `notify_inval_inode` does not, so programs
+  appended behind the end. `correctSize` has a second process ask before a lock is granted. Never use the mount in the
+  client's own process: killed while it waits there, it can not end, and the mount hangs.
 - The server keeps locks after a connection ends, so forget one when its release is sent, not when it is answered, and
   release all before a file is closed. Claim to have had a lock "recently" only from when a request was sent that has an
   answer: a wrong claim after a restart of the server damages files.

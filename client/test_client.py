@@ -422,7 +422,7 @@ class Fuse9pTest(MountTestCase):
             self.assertEqual((160, 159), base.execute("select count(*), max(number) from numbers").fetchone())
 
     def test_growing_while_others_lock(self):
-        """Programs of a mount lock a file at the same time that was empty before. They can read all that is there."""
+        """Programs of a mount lock a file at the same time that was empty before, or is now. They read what is there."""
         first, second = self.two_mounts()
         put(self.there("file"), b"")
         script = """
@@ -437,7 +437,7 @@ class Fuse9pTest(MountTestCase):
                     fcntl.lockf(file, fcntl.LOCK_UN)
                     say("ok" if seen == count == size else f"{size} bytes, but it saw {seen} and read {count}")
             """
-        programs = [self.program(script, f"{first}/file") for _ in range(3)]
+        programs = [self.program(script, f"{first}/file") for _ in range(10)]
         with open(f"{second}/file", "r+b", buffering=0) as file:
             end, size = time.monotonic() + 8, 0
             while time.monotonic() < end:
@@ -448,7 +448,104 @@ class Fuse9pTest(MountTestCase):
                 for each in programs:
                     each.stdin.write(f"{size}\n")
                     each.stdin.flush()
-                self.assertEqual(["ok\n"] * 3, [each.stdout.readline() for each in programs])
+                self.assertEqual(["ok\n"] * 10, [each.stdout.readline() for each in programs])
+
+    def lengths(self, path, other, before=b"x" * 8192):
+        """Another computer makes a locked file shorter and longer. 'path' appends to it, and 'other' is at the other
+        computer. Both stay open: only a lock tells the kernel how long the file is."""
+        with open(path, "a+b", buffering=0) as mine, open(other, "r+b", buffering=0) as theirs:
+            def change(size, more=b""):
+                fcntl.lockf(theirs, fcntl.LOCK_EX)
+                theirs.truncate(size)
+                theirs.seek(0, os.SEEK_END)
+                theirs.write(more)
+                fcntl.lockf(theirs, fcntl.LOCK_UN)
+
+            def append(data):
+                fcntl.lockf(mine, fcntl.LOCK_EX)
+                mine.write(data)
+                fcntl.lockf(mine, fcntl.LOCK_UN)
+
+            yield change, append, mine
+
+    @contextlib.contextmanager
+    def shared_log(self):
+        first, second = self.two_mounts()
+        put(self.there("log"), b"x" * 8192)
+        yield from self.lengths(f"{first}/log", f"{second}/log")
+
+    def test_appending_after_others_made_it_shorter(self):
+        with self.shared_log() as (change, append, _):
+            append(b"y")
+            for size in (3, 0, 5000, 1):
+                change(size)
+                append(b"new")
+                data = get(self.there("log"))
+                self.assertEqual((size + 3, b"new"), (len(data), data[size:]))
+
+    def test_appending_after_others_made_it_shorter_and_longer(self):
+        with self.shared_log() as (change, append, mine):
+            for look in (lambda: os.fstat(mine.fileno()), lambda: os.stat(self.here("log"))):
+                append(b"y" * 100)
+                change(3)
+                fcntl.lockf(mine, fcntl.LOCK_SH)
+                self.assertEqual(3, look().st_size)
+                fcntl.lockf(mine, fcntl.LOCK_UN)
+                change(3, b"other")
+                append(b"new")
+                self.assertEqual(b"other" + b"new", get(self.there("log"))[3:])
+
+    def test_appending_to_a_shorter_file_without_its_name(self):
+        """It was renamed, and then removed."""
+        with self.shared_log() as (change, append, mine):
+            append(b"y")
+            os.rename(self.here("log"), self.here("log.1"))
+            change(3)
+            append(b"new")
+            self.assertEqual(6, os.stat(self.there("log.1")).st_size)
+            put(self.there("log"), b"another file")
+            os.remove(self.here("log.1"))
+            change(1)
+            append(b"new")
+            self.assertEqual(4, os.fstat(mine.fileno()).st_size)
+            self.assertEqual(b"another file", get(self.there("log")))
+
+    def helper_of(self, mount):
+        """The process that asks the mount for sizes, and the one of the mount."""
+        found = {}
+        for each in glob.glob("/proc/[0-9]*/cmdline"):
+            try:
+                if mount.encode() in get(each).split(b"\0"):
+                    status = get(os.path.join(os.path.dirname(each), "status")).decode()
+                    found[int(each.split("/")[2])] = int(re.search(r"PPid:\s*(\d+)", status)[1])
+            except OSError:
+                pass  # It has ended
+        return next((process, parent) for process, parent in found.items() if parent in found)
+
+    def test_without_the_process_that_asks_for_sizes(self):
+        with self.shared_log() as (change, append, mine):
+            os.kill(self.helper_of(self.mount)[0], signal.SIGKILL)
+            for size in (3, 5000, 10):
+                change(size)
+                fcntl.lockf(mine, fcntl.LOCK_EX)
+                self.assertEqual(size, os.fstat(mine.fileno()).st_size)
+                fcntl.lockf(mine, fcntl.LOCK_UN)
+                append(b"new")
+                self.assertEqual(b"new", get(self.there("log"))[size:])
+
+    def test_killed_client(self):
+        """Nothing hangs: programs get errors, and the process that asks for sizes ends too."""
+        helper, client = self.helper_of(self.mount)
+        self.assertEqual([], [name for name in os.listdir(self.mount) if "measured" in name])
+        self.assertFalse(os.path.exists(self.here(".mount.9pfuse-measured")))
+        os.kill(client, signal.SIGKILL)
+        for _ in range(100):
+            if not os.path.exists(f"/proc/{helper}"):
+                break
+            time.sleep(0.05)
+        self.assertFalse(os.path.exists(f"/proc/{helper}"))
+        with self.assertRaises(OSError):
+            os.listdir(self.mount)
 
     def test_appending_to_a_locked_file(self):
         """It is open all the time, so only the lock tells the kernel how long the file is now."""
