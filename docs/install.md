@@ -64,6 +64,7 @@ There are two ways to mount, with the same options:
 | Many small files | [Quick](nfs-comparison.md#a-client-that-does-not-wait) | One round trip after the other |
 | Changes by others | Seen within a second | Seen at once, or never with `cache=loose` |
 | Locks after a lost connection | [Kept for 30 seconds](../client/README.md#a-lost-connection) | Lost |
+| Files it can remember | Any number | About 65,000 with `cache=loose`, [see below](#many-files-with-cacheloose) |
 | After a lost connection | It [connects again](../client/README.md#a-lost-connection), and programs wait | Every operation fails until you mount again |
 
 ```shell
@@ -75,6 +76,26 @@ sudo mount -t 9ps files.example.org:/home /mnt/home -o cert=$PWD/alice.crt,key=$
 ```
 
 Without encryption, the kernel can also mount a Unix socket of a server on the same computer: `mount -t 9p` with `trans=unix`.
+
+### Many files with `cache=loose`
+
+With `cache=loose`, the kernel keeps something open on the server for each file that it remembers, and the server allows
+65,536 of them for each connection. A program that goes through more files than that, such as `find`, `du` or a backup,
+then gets *Too many open files*. Without that option, which is the default, there is no such limit, and `mount.9pfuse` has
+none either.
+
+The kernel forgets files when it needs the memory, or when root tells it to: `echo 2 > /proc/sys/vm/drop_caches`.
+
+Each of these files also takes one of the 524,288 descriptors that the service has for all its clients, so about eight such
+mounts can use them up for everybody. An apsiod that you start yourself has fewer: see `ulimit -Hn`.
+
+Use `cache=loose` only for trees with fewer files, that nobody else changes meanwhile.
+
+### Locks
+
+A program that waits for a lock gets it as soon as it is free, if that takes less than 5 seconds. For longer ones,
+`mount.9ps` asks again after 30 seconds: that is how the kernel's client works. `flock --timeout` can end up to 5 seconds
+late there.
 
 ## Updates
 
