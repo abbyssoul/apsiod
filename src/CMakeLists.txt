@@ -12,7 +12,10 @@ add_library(${PROJECT_NAME}_core STATIC
     )
 target_compile_features(${PROJECT_NAME}_core PUBLIC cxx_std_23)
 target_include_directories(${PROJECT_NAME}_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(${PROJECT_NAME}_core PUBLIC libapsio::libapsio spdlog::spdlog PRIVATE libkvic::libkvic)
+target_link_libraries(${PROJECT_NAME}_core
+        PUBLIC libapsio::libapsio liblogq::liblogq libmetriq::libmetriq
+        PRIVATE libkvic::libkvic
+    )
 
 add_executable(${PROJECT_NAME} main.cpp)
 target_link_libraries(${PROJECT_NAME} PRIVATE

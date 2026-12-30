@@ -40,7 +40,10 @@ contains(std::string const& text, std::string_view part) {
 std::string
 write(Metrics& metrics, Identity const& identity = {"host", "alice", "unix:/run/x", "1.2.3"}) {
 	auto const start = std::chrono::system_clock::time_point{100s};
-	return toOtlp(metrics, identity, {.lostLogLines = 3, .stalledFor = 1500ms, .startedAt = start, .now = start + 1ns});
+	auto	   out	 = metriq::Writer{resourceOf(identity), {.startedAt = start, .now = start + 1ns}};
+	writeMetrics(out, metrics, 3);
+
+	return out.take();
 }
 
 }  // anonymous namespace
@@ -71,9 +74,7 @@ TEST(TestTelemetry, numbersHaveTheirForm) {
 							   R"({"key":"result","value":{"stringValue":"error"}}],)"
 							   R"("startTimeUnixNano":"100000000000","timeUnixNano":"100000000001","asInt":"1"})"));
 	EXPECT_TRUE(contains(text, R"("count":"2","sum":30.00002,"bucketCounts":["0","1","0",)"));
-	EXPECT_TRUE(contains(text, R"("explicitBounds":[1e-05,2.5e-05,5e-05,1e-04,)"));
 	EXPECT_TRUE(contains(text, R"("asInt":"3")"));  // Lost lines
-	EXPECT_TRUE(contains(text, R"("asDouble":1.5})"));
 	EXPECT_FALSE(contains(text, "disk.duration"));  // Nothing was done on a thread
 
 	metrics.onRequest({.type = 116, .usedThread = true, .total = 5us, .worked = 1us});

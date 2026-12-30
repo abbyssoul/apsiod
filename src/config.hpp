@@ -24,6 +24,7 @@
 
 #include <apsio/log.hpp>
 
+#include <metriq/collector.hpp>
 #include <solace/dialstring.hpp>
 #include <solace/inplaceVector.hpp>
 #include <solace/optional.hpp>
@@ -54,22 +55,7 @@ struct TlsFiles {
 };
 
 
-/// Where metrics are sent. It is not encrypted, so that can only be this computer.
-struct Collector {
-	/// Port of collectors for OTLP over HTTP, if none is given.
-	static constexpr Solace::uint16 DefaultPort = 4318;
-
-	static constexpr Solace::uint16 DefaultInterval = 15;
-	static constexpr Solace::uint16 MaxInterval		= 3600;
-
-	bool		   isIPv6{false};  //!< Then the address is ::1
-	Solace::uint32 address{0};  //!< IPv4 address from 127.0.0.0/8, the first byte is the highest
-	Solace::uint16 port{DefaultPort};
-	Solace::uint16 interval{DefaultInterval};  //!< Seconds from one time to the next
-
-	/// Address and port, such as "127.0.0.1:4318".
-	std::string name() const;
-};
+using metriq::Collector;
 
 
 /**

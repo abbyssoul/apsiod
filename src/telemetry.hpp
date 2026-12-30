@@ -16,7 +16,7 @@
 /*******************************************************************************
  * apsiod: sends metrics to a collector
  *	@file		telemetry.hpp
- *	@brief		Metrics as OTLP, the protocol of OpenTelemetry, in JSON over HTTP.
+ *	@brief		Which metrics there are. How they are sent is the work of libmetriq.
  ******************************************************************************/
 #pragma once
 #ifndef APSIOD_TELEMETRY_HPP
@@ -27,12 +27,11 @@
 #include "metrics.hpp"
 
 #include <apsio/server.hpp>
+#include <metriq/exporter.hpp>
+#include <metriq/otlp.hpp>
 
-#include <atomic>
-#include <chrono>
 #include <functional>
 #include <string>
-#include <string_view>
 #include <thread>
 
 
@@ -47,50 +46,34 @@ struct Identity {
 };
 
 
-/// Numbers that are not in Metrics.
-struct Extras {
-	Solace::uint64						  lostLogLines{0};
-	std::chrono::nanoseconds			  stalledFor{0};  //!< Since when the server's thread does not get to anything
-	std::chrono::system_clock::time_point startedAt{};
-	std::chrono::system_clock::time_point now{};
-};
+/// Attributes that all metrics have.
+metriq::Resource resourceOf(Identity const& identity);
 
 
 /**
- * Write all metrics as a request of OTLP. Counters are those since the start.
+ * Write all metrics but those about the loop, which the exporter adds. Counters are those since the start.
  * @param metrics Its peaks begin anew.
  */
-std::string toOtlp(Metrics& metrics, Identity const& identity, Extras const& extras);
+void writeMetrics(metriq::Writer& out, Metrics& metrics, Solace::uint64 lostLogLines);
 
 
 /**
- * Sends the metrics of a server at regular intervals, from a thread of its own. If the collector is slow or gone,
- * nobody waits for it: it gets the numbers next time, as they are totals. The server's thread is only asked for a sign
- * of life each second, which also tells how long others have to wait for it.
+ * Sends the metrics of a server at regular intervals, from a thread of its own. See metriq::Exporter: nobody waits for
+ * the collector, and the server's thread is only asked for a sign of life each second.
  */
 class Telemetry {
 public:
-	using Clock = std::chrono::steady_clock;
-
-	/// Time for the collector to take a request and answer it.
-	static constexpr std::chrono::seconds RequestTime{5};
-
-	/// The same at the end, when the last numbers are sent.
-	static constexpr std::chrono::seconds ClosingTime{1};
-
-	/// How often to look after the server's thread.
-	static constexpr std::chrono::seconds ProbeInterval{1};
-
 	/**
 	 * Begin to send.
 	 * @param server Has to outlive this.
 	 * @param update Called by the thread of the server each second, for what has to be asked for there.
 	 * @throws std::system_error If there can not be a thread.
 	 */
-	Telemetry(Collector const& collector, Identity identity, Metrics& metrics, Log& log, apsio::Server& server,
-			  std::function<void()> update);
+	Telemetry(Collector const& collector, Identity const& identity, Metrics& metrics, Log& log,
+			  apsio::Server& server, std::function<void()> update);
 
-	/// Send the last numbers. This takes no longer than ClosingTime. The server must not run any more.
+	/// Send the last numbers, for metriq::Exporter::ClosingTime, or twice that if it is sending already. The server must
+	/// not run any more.
 	~Telemetry();
 
 	Telemetry(Telemetry const&)				= delete;
@@ -99,42 +82,17 @@ public:
 private:
 	/// What the server's thread does as a sign of life.
 	struct Answer final : public apsio::Task {
-		explicit Answer(Telemetry& telemetry) noexcept
-			: owner{telemetry} {}
+		explicit Answer(metriq::Exporter& exporter) noexcept
+			: owner{exporter} {}
 
 		void run() noexcept override { owner.answer(); }
 
-		Telemetry& owner;
+		metriq::Exporter& owner;
 	};
 
-	void run() noexcept;
-
-	/// Ask the server's thread for a sign of life, unless it still owes one.
-	void probe() noexcept;
-
-	void answer() noexcept;
-
-	void send() noexcept;
-
-	/// Send a request to the collector. @return What is wrong, or an empty text.
-	std::string post(std::string_view body);
-
-	/// Wait until the socket is ready. @return False if there is no time left.
-	bool waitFor(int descriptor, short event, Clock::time_point& giveUpAt) const noexcept;  // NOLINT(runtime/int)
-
-	Collector			  _collector;
-	Identity			  _identity;
-	Metrics&			  _metrics;
-	Log&				  _log;
-	apsio::Server&		  _server;
-	std::function<void()> _update;
-
-	std::chrono::system_clock::time_point _startedAt{std::chrono::system_clock::now()};
-	std::atomic<Clock::rep>				  _askedAt{0};  //!< When a sign of life was asked for, or 0 if there was one
-	Answer								  _answer{*this};
-	bool								  _isFailing{false};
-	int									  _stopEvent;  //!< An eventfd: it can be read once this has to stop
-	std::thread							  _thread;
+	metriq::Exporter _exporter;
+	Answer			 _answer{_exporter};
+	std::thread		 _thread;
 };
 
 }  // End of namespace apsiod

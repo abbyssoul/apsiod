@@ -23,10 +23,10 @@
 #define APSIOD_METRICS_HPP
 
 #include <apsio/metrics.hpp>
+#include <metriq/metrics.hpp>
 
 #include <solace/types.hpp>
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -35,62 +35,9 @@
 
 namespace apsiod {
 
-/// A number that one thread changes, and others read. That is as quick as a number that is not atomic.
-class Counter {
-public:
-	void add(Solace::uint64 count) noexcept {
-		_value.store(_value.load(std::memory_order_relaxed) + count, std::memory_order_relaxed);
-	}
-	void set(Solace::uint64 value) noexcept { _value.store(value, std::memory_order_relaxed); }
-
-	Solace::uint64 get() const noexcept { return _value.load(std::memory_order_relaxed); }
-
-private:
-	std::atomic<Solace::uint64> _value{0};
-};
-
-
-/// The largest value since it was last read. One thread adds values, and another one reads them.
-class Peak {
-public:
-	void add(Solace::uint64 value) noexcept {
-		auto old = _value.load(std::memory_order_relaxed);
-		while (old < value && !_value.compare_exchange_weak(old, value, std::memory_order_relaxed)) {}
-	}
-
-	Solace::uint64 take() noexcept { return _value.exchange(0, std::memory_order_relaxed); }
-
-private:
-	std::atomic<Solace::uint64> _value{0};
-};
-
-
-/// How many durations were how long.
-class Histogram {
-public:
-	using Duration = std::chrono::nanoseconds;
-
-	/// Largest duration of each bucket, in microseconds. One more bucket has all that took longer.
-	static constexpr std::array<Solace::int64, 20> Bounds{
-		10,	   25,	  50,	 100,	 250,	 500,	 1000,	  2500,	   5000,	 10000,
-		25000, 50000, 100000, 250000, 500000, 1000000, 2500000, 10000000, 30000000, 60000000};
-
-	void add(Duration duration) noexcept {
-		// Round up, or 10.5 us would be in the bucket of those that took 10 us at most
-		auto const microseconds = std::chrono::ceil<std::chrono::microseconds>(duration).count();
-		auto const bucket		= std::ranges::lower_bound(Bounds, microseconds);
-		_buckets[static_cast<std::size_t>(bucket - Bounds.begin())].add(1);
-		_sum.add(static_cast<Solace::uint64>(std::max(duration, Duration{0}).count()));
-	}
-
-	std::array<Counter, Bounds.size() + 1> const& buckets() const noexcept { return _buckets; }
-
-	Duration sum() const noexcept { return Duration{static_cast<Duration::rep>(_sum.get())}; }
-
-private:
-	std::array<Counter, Bounds.size() + 1> _buckets{};
-	Counter								   _sum{};
-};
+using metriq::Counter;
+using metriq::Histogram;
+using metriq::Peak;
 
 
 /**
@@ -149,7 +96,6 @@ public:
 	Histogram									 waitForThread{};
 	Histogram									 waitForMemory{};  //!< Of requests that had to wait
 	Histogram									 sending{};
-	Histogram									 loopDelay{};  //!< Until the server's thread gets to something new
 
 	Counter sessions{};
 	Counter busyFileThreads{};

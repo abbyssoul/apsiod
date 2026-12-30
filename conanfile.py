@@ -75,7 +75,8 @@ class ApsiodConan(ConanFile):
         self.requires("libapsio/[>=0.1.3 <1, include_prerelease]", options={"with_tls": True})
         self.requires("libclime/[>=0.6 <1, include_prerelease]")
         self.requires("libkvic/[>=0.1 <1, include_prerelease]")
-        self.requires("spdlog/[>=1.15 <2]")
+        self.requires("liblogq/[>=0.1 <1, include_prerelease]")
+        self.requires("libmetriq/[>=0.1 <1, include_prerelease]")
         if self.options.with_client:
             self.requires("libfuse/3.18.2")
             self.requires("openssl/[>=3.0 <4]")

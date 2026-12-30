@@ -28,49 +28,6 @@ using namespace apsiod;
 using namespace std::chrono_literals;
 
 
-namespace {
-
-/// Index of the bucket that a duration is counted in
-size_t
-bucketOf(std::chrono::nanoseconds duration) {
-	auto histogram = Histogram{};
-	histogram.add(duration);
-	for (size_t i = 0; i < histogram.buckets().size(); ++i) {
-		if (histogram.buckets()[i].get() == 1) {
-			return i;
-		}
-	}
-
-	return histogram.buckets().size();
-}
-
-}  // anonymous namespace
-
-
-TEST(TestMetrics, boundsBelongToTheirBucket) {
-	EXPECT_EQ(0U, bucketOf(0ns));
-	EXPECT_EQ(0U, bucketOf(-5us));
-	EXPECT_EQ(0U, bucketOf(10us));
-	EXPECT_EQ(1U, bucketOf(10us + 1ns));
-	EXPECT_EQ(1U, bucketOf(25us));
-	EXPECT_EQ(6U, bucketOf(1ms));
-	EXPECT_EQ(17U, bucketOf(10s));
-	EXPECT_EQ(18U, bucketOf(10s + 1ns));
-	EXPECT_EQ(19U, bucketOf(60s));
-	EXPECT_EQ(20U, bucketOf(60s + 1ns));
-	EXPECT_EQ(20U, bucketOf(24h * 365));
-}
-
-
-TEST(TestMetrics, histogramHasTheSum) {
-	auto histogram = Histogram{};
-	histogram.add(3ms);
-	histogram.add(4s);
-	histogram.add(-1s);
-	EXPECT_EQ(4003ms, histogram.sum());
-}
-
-
 TEST(TestMetrics, requestsAreCountedByType) {
 	auto metrics = Metrics{2, 0};
 	EXPECT_EQ(0U, metrics.typeCount());

@@ -23,13 +23,16 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
   think that files are protected. New settings need unit tests, a line in `man/apsiod.conf.5`, and if useful one in
   `docs/example.conf`.
 - Log through `Log`, never to stderr directly: whoever serves clients must not wait for whoever reads the log. Keep
-  `discard_new`: with spdlog's default, `block`, a log that nobody read stopped the server for everybody.
+  its `discard_new`: with spdlog's default, `block`, a log that nobody read stopped the server for everybody. The queue and
+  the output are in liblogq, which libtribe's example uses too: fix them there, and move the pin. `LogTest` checks them.
 - The main thread is that of the server, and only calls `Server::run`. Signals and the memory guard have a thread of their
   own, `Daemon::control`. Whatever it wants of the server goes through `onServer`. All that was
-  measured about giving memory back was with the server on the main thread. apsiod does not use Asio.
-- Metrics: a new number goes into `Metrics` (fixed size, one writer: the server's thread), `toOtlp`, the table in
+  measured about giving memory back was with the server on the main thread. apsiod does not use Asio itself: only libmetriq
+  does, inside.
+- Metrics: a new number goes into `Metrics` (fixed size, one writer: the server's thread), `writeMetrics`, the table in
   `docs/setup.md` and `TelemetryTest`. Never use the name of a client or a file as a label: each value is a series of its
-  own. Clients must never wait for the collector: only the thread of `Telemetry` talks to it.
+  own. Clients must never wait for the collector: only the thread of `Telemetry` talks to it. How it does that is in
+  libmetriq, which libtribe's example uses too: fix it there, and move the pin.
 - apsiod may close clients, but never end because there are too many: `MemoryGuard` looks at the memory of the computer, as
   the kernel takes several GiB for connections that neither `memory-mib` nor `MemoryMax` counts. Nothing that it calls may
   allocate. After changes to it, repeat the burst of 100,000 writers in `docs/load-test-monitoring.md`, with a watchdog.
