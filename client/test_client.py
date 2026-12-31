@@ -1012,7 +1012,9 @@ class Relay:
         self.port = self.listener.getsockname()[1]
         self.loses = threading.Event()
         self.passes = 0  # Answers that still arrive while 'loses' is set
+        self.swallows = threading.Event()  # Lose requests: the server gets nothing until the next connection
         self.refuses = threading.Event()
+        self.next_passes = None  # Answers of the next connection until it is cut
         self.pairs = []
         self.count = 0
         self.kept = set()
@@ -1034,6 +1036,7 @@ class Relay:
                 continue
             self.count += 1
             self.loses.clear()
+            self.swallows.clear()
             self.pairs.append((client, server))
             threading.Thread(target=self.serve, args=(client, server), daemon=True).start()
 
@@ -1047,12 +1050,21 @@ class Relay:
                 time.sleep(0.01)
 
     def pass_on(self, source, target, is_answer):
+        left = None
+        if is_answer:
+            left, self.next_passes = self.next_passes, None
         try:
             while data := source.recv(1 << 18):
+                if left is not None:
+                    if left == 0:
+                        break
+                    left -= 1
                 if is_answer and self.loses.is_set():
                     if self.passes == 0:
                         continue
                     self.passes -= 1
+                if not is_answer and self.swallows.is_set():
+                    continue
                 target.sendall(data)
         except OSError:
             pass
@@ -1432,6 +1444,153 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         relay.cut()
         relay.refuses.clear()
         self.assertEqual("2\n", linker.communicate(timeout=20)[0])
+
+    # What a program makes, and prints. It ends with an error number if it can not
+    MAKERS = {
+        "mkdir": "os.mkdir(name, 0o750)",
+        "symlink": "os.symlink('target', name)",
+        "exclusive": "write(os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))",
+        "exclusive, read-only": "write(os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o444))",
+        "read-only": "write(os.open(name, os.O_CREAT | os.O_WRONLY, 0o400))",
+    }
+
+    def make(self, relay, name, how, while_lost, lose):
+        """Have a program make something while 'lose' is set, and return what it says when the connection is back."""
+        maker = self.program(f"""
+            def write(file):
+                os.write(file, b"mine")
+                os.close(file)
+            name = sys.argv[1]
+            time.sleep(0.2)
+            os.stat(os.path.dirname(name))  # So that the kernel asks for nothing else before it makes something
+            os.path.lexists(name)
+            say("go")
+            input()
+            try:
+                {how}
+                say(oct(os.lstat(name).st_mode & 0o7777))
+            except OSError as error:
+                say(errno.errorcode[error.errno])""", self.here(name))
+        self.assertEqual("go\n", maker.stdout.readline())
+        relay.refuses.set()
+        relay.passes = 0
+        lose.set()
+        maker.stdin.write("\n")
+        maker.stdin.flush()
+        time.sleep(0.3)
+        try:
+            self.assertIsNone(maker.poll(), "the test has to lose the answer")
+            while_lost()
+        finally:
+            relay.cut()
+            relay.refuses.clear()
+        return maker.communicate(timeout=20)[0].strip()
+
+    @unittest.skipUnless(HAS_NEWS, "the client asks more often, so other answers would be lost")
+    def test_nothing_is_made_twice(self):
+        """The server has made it, but the answer was lost. It must not say that it was somebody else."""
+        relay = self.relay("--kernel-time=60", "--timeout=60")
+        modes = {"mkdir": "0o750", "symlink": "0o777", "exclusive": "0o600", "exclusive, read-only": "0o444",
+                 "read-only": "0o400"}
+        for number, (kind, how) in enumerate(self.MAKERS.items()):
+            with self.subTest(kind):
+                name = f"new{number}"
+
+                def is_made(name=name):
+                    self.assertTrue(os.path.lexists(self.there(name)), "the server has to make it")
+
+                self.assertEqual(modes[kind], self.make(relay, name, how, is_made, relay.loses))
+                self.assertEqual(int(modes[kind], 8), os.lstat(self.there(name)).st_mode & 0o7777)
+                if "write" in how:
+                    self.assertEqual(b"mine", get(self.there(name)))
+                    self.assertEqual(b"mine", get(self.here(name)))
+        self.assertEqual("target", os.readlink(self.here("new1")))
+
+    @unittest.skipUnless(HAS_NEWS, "the client asks more often, so other answers would be lost")
+    def test_what_others_make_is_not_ones_own(self):
+        """Programs use this for locks: only one of them may believe that it has made the file."""
+        relay = self.relay("--kernel-time=60", "--timeout=60")
+        lock = "write(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))"
+
+        def make(name):
+            put(self.there(name), b"theirs")
+
+        def replace(name):
+            os.remove(self.there(name))
+            make(name)
+
+        self.assertEqual("EEXIST", self.make(relay, "one", lock, lambda: make("one"), relay.swallows))
+        self.assertEqual("EEXIST", self.make(relay, "two", lock, lambda: replace("two"), relay.loses))
+        self.assertEqual("EEXIST", self.make(relay, "d", "os.mkdir(name)", lambda: os.mkdir(self.there("d")),
+                                             relay.swallows))
+        self.assertEqual([b"theirs", b"theirs"], [get(self.there(name)) for name in ("one", "two")])
+
+        # Another program of the same mount has made it, on the same connection
+        put(self.here("three"), b"first")
+        os.rename(self.there("three"), self.there("away"))
+        time.sleep(0.3)
+        self.assertEqual("EEXIST", self.make(relay, "three", lock, lambda: os.rename(self.there("away"),
+                                                                                  self.there("three")), relay.swallows))
+
+    @unittest.skipUnless(HAS_NEWS, "the client asks more often, so other answers would be lost")
+    def test_made_before_a_second_loss(self):
+        """The answer about the second attempt is lost as well."""
+        relay = self.relay("--kernel-time=60", "--timeout=60")
+
+        for passes in range(5, 14):
+            with self.subTest(passes=passes):
+                relay.next_passes = passes
+                name = f"d{passes}"
+
+                def is_made(name=name):
+                    self.assertTrue(os.path.isdir(self.there(name)), "the server has to make it")
+
+                self.assertEqual("0o750", self.make(relay, name, "os.mkdir(name, 0o750)", is_made, relay.loses))
+                relay.cut()  # If that was not enough answers to be cut, the next program must not lose them
+                os.statvfs(self.here(""))
+
+    @unittest.skipIf("--no-ordered" in OPTIONS, "it does not ask for the promise then")
+    def test_making_while_connections_end(self):
+        """Nobody gets an error for what it has made itself, and only one program at a time has a lock file."""
+        mounts = []
+        for number in range(2):
+            relay = self.relay(number=number + 1)
+            mounts.append((relay, self.mount))
+        with tempfile.TemporaryDirectory() as witness:
+            programs = [self.program("""
+                import random, time
+                top, witness, me = sys.argv[1:]
+                made = locks = 0
+                end = time.monotonic() + 6
+                while time.monotonic() < end:
+                    made += 1
+                    name = f"{top}/{me}-{made}"
+                    os.mkdir(name)
+                    os.symlink("target", name + "/link")
+                    file = os.open(name + "/file", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o444)
+                    os.close(file)
+                    try:
+                        os.close(os.open(top + "/lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                    except FileExistsError:
+                        continue
+                    os.close(os.open(witness + "/lock", os.O_CREAT | os.O_EXCL))  # Fails if somebody else has it
+                    locks += 1
+                    time.sleep(random.random() / 100)
+                    os.unlink(witness + "/lock")
+                    os.unlink(top + "/lock")
+                say(f"{made} {locks}")""", place, witness, f"{number}{index}")
+                        for number, (_, place) in enumerate(mounts) for index in range(3)]
+            while any(each.poll() is None for each in programs):
+                time.sleep(random.uniform(0.02, 0.4))
+                random.choice(mounts)[0].cut()
+            made = locks = 0
+            for each in programs:
+                output = each.communicate(timeout=20)[0]
+                self.assertEqual(0, each.returncode, output)
+                made += int(output.split()[0])
+                locks += int(output.split()[1])
+        self.assertEqual(made, len([name for name in os.listdir(self.home) if "-" in name]))
+        self.assertGreater(locks, 0)
 
     def test_other_names_are_found(self):
         relay = self.relay()

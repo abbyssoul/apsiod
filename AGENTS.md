@@ -61,6 +61,12 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
   were locked. SQLite failed in one of 40 runs. `test_growing_while_others_lock` finds it within a second.
 - When `mount.9pfuse` connects again, requests that wait can still clunk fids that count as free. So whatever is sent before
   them needs `unusedFid`, not `newFid`: a directory lost its fid that way, and programs in it got `ESTALE`.
+- When a repeated `mkdir`, `symlink` or creation gives `EEXIST`, only a clear yes of the server means that this client has
+  made it, see `askWhoMade`. Never conclude it from the owner, times or names: programs use such files as locks. The
+  server counts these requests, so whatever is sent of that kind has to go through `prepare`.
+- A fid that belongs to no node yet is not found again on a new connection. So an operation that needs one has to be a
+  single batch, which is repeated as a whole. `test_making_while_connections_end` finds such faults, but only with a dozen
+  runs of it side by side.
 - Only an answer to the kernel's own question makes a file shorter for it. `notify_inval_inode` does not, so programs
   appended behind the end. `correctSize` has a second process ask before a lock is granted. Never use the mount in the
   client's own process: killed while it waits there, it can not end, and the mount hangs.

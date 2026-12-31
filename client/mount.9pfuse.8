@@ -180,7 +180,7 @@ Extended attributes are not supported.
 A mount can have 256 locks at a time.
 If a client with locks does not come back, others wait for them for 30 seconds after the server has noticed that.
 .PP
-If the connection is lost before the server has answered,
+If the server was restarted, or the client was away for more than 30 seconds, before the server's answer arrived,
 .BR mkdir (2),
 .BR symlink (2)
 and

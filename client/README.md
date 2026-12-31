@@ -84,6 +84,8 @@ Without it, 9P allows the server any order. Then the client sends the requests o
 writes first. That is correct with any 9P2000.L server, and slower: with a round trip of 10 ms, 64 ms instead of 27 to
 create a file. Only libapsio was tried, in a version without the promise as well.
 
+It also asks for `+creations`, for a [lost connection](#a-lost-connection).
+
 ## News about changes
 
 It asks for `9P2000.L+ordered+changes`, see libapsio's
@@ -130,6 +132,12 @@ often, up to every 10 seconds. Programs wait meanwhile, and then go on. The log 
 - **What was not answered is sent again**, in the same order. Writes and changes of attributes can be done twice without
   harm. Before the client repeats a removal or a rename, it looks whether that was done already, so nothing that
   somebody has created under the name since is removed.
+- **Nothing is made twice.** If `mkdir`, `symlink`, or creating a file fails with `EEXIST` when it is repeated, the client
+  asks the server whether its first request has made it, see
+  [libapsio](https://github.com/abbyssoul/libapsio/blob/master/docs/lost-answers.md). Only then the program is told that
+  it has. So of several programs that make the same lock file, still only one succeeds.
+- **Nothing happens late.** Before the client repeats anything, the server has ended the old connection, and has finished
+  what it had begun for that. Otherwise an old removal or write could come after newer ones.
 - **`fsync` tells of data in danger.** A server whose computer has crashed may have lost what it had confirmed, but had
   not on its disk. So after a new connection, `fsync` fails once with `EIO` for a file that was written in the last
   60 seconds before, and not synced. It does so after a mere failure of the network too, as the client can not tell
@@ -150,9 +158,12 @@ of the network, the server first needs up to about two minutes to notice. A lock
 such as when the client was away for longer. Other servers, and libapsio before December 2026, do not keep locks: with
 them, nobody notices if somebody else takes a lock and also releases it before this client is there again.
 
-`mkdir`, `symlink`, and creating a file that must not exist yet can report `EEXIST` although it was this client that
-made it, if the connection was lost before the answer came. And a write that the server had begun when the
-connection broke can still reach the file after a newer one that was sent by the new connection.
+The server does not know what a client has made if it was restarted, or if the client is back more than 30 seconds after
+the server has noticed that it had gone. Then `mkdir`, `symlink`, and creating a file that must not exist yet can still
+report `EEXIST` although it was this client that made it. So can other servers, and libapsio before the end of December 2026.
+
+With those servers, a write that had begun when the connection broke can also still reach the file after a newer one that
+was sent by the new connection.
 
 ## What is missing
 

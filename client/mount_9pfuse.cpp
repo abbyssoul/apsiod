@@ -215,6 +215,12 @@ private:
 	size_t                  _size{0};
 };
 
+/// A request that has made something, or should have. The server can be asked whether it has: see askWhoMade()
+struct Attempt {
+	std::string connection;  ///< The name of the connection
+	uint64_t    number{0};   ///< Which one of such requests on that connection
+};
+
 /// Values in the body of a response, in order. Reading past the end gives zeros and is remembered.
 class Response {
 public:
@@ -251,6 +257,7 @@ public:
 	bool isShort() const { return _isShort; }
 
 	bool isRepeated{false};  ///< The request was sent before, on another connection
+	std::vector<Attempt> attempts{};  ///< Then, if it makes something: what it was before, as far as the server can tell
 
 private:
 	uint8_t _type{LError};
@@ -310,7 +317,17 @@ public:
 		_ssl = ssl;
 		_fd = fd;
 		_hasFailed = false;
+		_name.clear();
 	}
+
+	/// The server remembers from now on what this connection makes.
+	void setName(std::string name) {
+		std::lock_guard lock{state};
+		_name = _lastName = std::move(name);
+		_madeCount = 0;
+	}
+	/// Of the last connection that had one, or empty
+	std::string const& lastName() const { return _lastName; }
 
 	/// Send requests, and call 'done' with all responses. It is called from the thread that receives, or at once if
 	/// the server is given up.
@@ -567,6 +584,7 @@ private:
 		uint64_t             number{0};
 		bool                 isSent{false};      ///< The server may have done it
 		bool                 isRepeated{false};
+		std::vector<Attempt> attempts{};  ///< Of the one request that makes something
 	};
 	static constexpr int    Tags = 60000;
 	static constexpr size_t FewBatches = 2;  ///< What one program waits for, and a file that it has closed before
@@ -575,6 +593,9 @@ private:
 		_freeTags.clear();
 		for (int tag = Tags; tag > 0; --tag) _freeTags.push_back(static_cast<uint16_t>(tag));
 	}
+
+	/// Requests that the server counts to remember what they have made. It is not needed for hard links
+	static bool isCounted(Type type) { return type == LCreate || type == MkDir || type == Symlink; }
 
 	/// Which requests of a batch have to be sent. What has made something must not do it again: that would be an error.
 	static std::vector<size_t> findWanted(Batch& batch) {
@@ -658,12 +679,20 @@ private:
 		auto const tag = _freeTags.front();
 		_freeTags.pop_front();
 		_waiting.emplace(tag, std::make_pair(batch, index));
+		if (!_name.empty() && isCounted(batch->requests[index].type())) {
+			batch->attempts.push_back({_name, ++_madeCount});
+		}
 		return batch->requests[index].finish(tag);
 	}
 
 	void complete(std::shared_ptr<Batch> const& batch, size_t index, Response&& response) {
 		batch->responses[index] = std::move(response);
 		batch->responses[index].isRepeated = batch->isRepeated;
+		if (batch->isRepeated && isCounted(batch->requests[index].type())) {
+			batch->responses[index].attempts = batch->attempts;
+			// This is the answer to the last one
+			if (!_name.empty() && !batch->attempts.empty()) batch->responses[index].attempts.pop_back();
+		}
 		batch->isAnswered[index] = true;
 		++batch->received;
 		if (!options.batch && batch->received < batch->requests.size()) {
@@ -770,6 +799,9 @@ private:
 	std::deque<std::pair<std::shared_ptr<Batch>, std::vector<size_t>>> _withoutTags;
 	std::vector<uint32_t> _freeFids;
 	uint32_t             _lastFid{0};
+	std::string          _name;          ///< Of this connection, or empty if the server does not remember what it makes
+	std::string          _lastName;      ///< Of the connection before, until this one has one
+	uint64_t             _madeCount{0};  ///< Requests on it that are counted
 	std::atomic<bool>    _isParked{false};     ///< Requests are kept, except those for recovery
 	std::atomic<bool>    _isConnected{false};  ///< While it is parked: the server has accepted the user again
 	bool                 _isGivenUp{false};   ///< Requests fail
@@ -1872,7 +1904,7 @@ void lookup(Question const& request, fuse_ino_t parent, char const* name) {
 			server->forget(fid);
 		} else if (!readAttributes(responses[1], attributes)) {
 			server->clunk(fid);
-			error = EIO;
+			error = responses[1].error() == ENOENT ? ENOENT : EIO;  // Somebody can have removed it in between
 		}
 		if (error) {
 			if (ahead) server->clunk(ahead->fid);
@@ -2255,6 +2287,67 @@ void open(Question const& request, fuse_ino_t inode, fuse_file_info* info) {
 
 // ---- Writing --------------------------------------------------------------------------------------------------------
 
+/// How to open a file that was made
+struct Opening {
+	uint32_t fid;
+	uint32_t flags;
+	mode_t   mode;  ///< That it was made with
+};
+
+/// Find out whether an earlier attempt to make something has made the file that has this name now, although its answer was
+/// lost, and open it. 'done' gets 0 with a fid of the file and its attributes if so. It gets EEXIST if not, or if the
+/// server can not be sure, and otherwise an error. Programs make files to lock others out, so nothing but a clear answer
+/// of the server counts. See libapsio's docs/lost-answers.md
+///
+/// All is one batch. If the connection is lost once more, that is repeated as a whole, but a fid that belongs to no node
+/// yet would not be found again.
+void askWhoMade(uint32_t directoryFid, std::string const& name, std::vector<Attempt> attempts,
+				std::optional<Opening> const& opening, std::function<void(int, uint32_t, Attributes const&)> done) {
+	if (attempts.empty()) {
+		done(EEXIST, NoFid, {});
+		return;
+	}
+	auto const last = std::move(attempts.back());
+	attempts.pop_back();
+	auto const fid = server->newFid();
+	auto const question = "/made/" + last.connection + "/" + std::to_string(last.number) + "/" + name;
+	auto requests = together(walk(directoryFid, fid, question), getAttrAndWatch(fid));
+	if (opening) {
+		// Whoever makes a file can write to it even if its mode does not allow that. So that is changed for a moment
+		mode_t const needed = opening->flags == O_RDONLY ? S_IRUSR
+			: opening->flags == O_WRONLY ? S_IWUSR : S_IRUSR | S_IWUSR;
+		bool const isChanged = (opening->mode & needed) != needed;
+		auto const addMode = [&](mode_t mode) {
+			constexpr uint32_t OnlyMode = 0x1;
+			auto request = Request{SetAttr};
+			request.add(fid).add(OnlyMode).add(uint32_t{mode & 07777}).add(uint32_t{0}).add(uint32_t{0});
+			for (int i = 0; i < 5; ++i) request.add(uint64_t{0});  // The size and times
+			requests.push_back(std::move(request));
+		};
+		if (isChanged) addMode(opening->mode | needed);
+		requests.push_back(walk(fid, opening->fid));
+		requests.push_back(std::move(Request{LOpen}.add(opening->fid).add(opening->flags)));
+		if (isChanged) addMode(opening->mode);
+	}
+	server->send(std::move(requests), [=, attempts = std::move(attempts), done = std::move(done)](Responses& responses) {
+		if (int const error = responses[0].error()) {
+			server->forget(fid);
+			error == ENOENT ? askWhoMade(directoryFid, name, attempts, opening, done) : done(error, NoFid, {});
+			return;
+		}
+		Attributes attributes;
+		int error = responses[1].error();
+		if (!error && !readAttributes(responses[1], attributes)) error = EIO;
+		for (size_t i = 2; i < responses.size() && !error; ++i) error = responses[i].error();
+		if (error) {
+			server->clunk(fid);
+			done(error, NoFid, {});
+			return;
+		}
+		done(0, fid, attributes);
+	});
+}
+
 void create(Question const& request, fuse_ino_t parent, char const* name, mode_t mode, fuse_file_info* info) {
 	auto const opened = *info;
 	std::lock_guard lock{state};
@@ -2275,35 +2368,58 @@ void create(Question const& request, fuse_ino_t parent, char const* name, mode_t
 					.add(uint32_t{mode & 07777}).add(uint32_t{getgid()})),
 			walk(parentFid, nodeFid, name), getAttrAndWatch(nodeFid)),
 			[=, name = std::string{name}, since = changeCount](Responses& responses) {
+		// The kernel gets the file, which is open with this fid
+		auto const finish = [=](uint32_t foundFid, uint32_t openFid, Attributes const& attributes) {
+			auto* node = remember(foundFid, attributes, since);
+			learnChild(*directory, name, attributes.st_ino, since);
+			place(*node, *directory, name);
+			auto const entry = entryOf(*node, *directory, name);
+			auto* const file = newOpenFile(node, openFid);
+			file->flags = static_cast<uint32_t>(opened.flags & O_ACCMODE);
+			openFiles.insert(file);
+			auto reply = opened;
+			reply.fh = reinterpret_cast<uint64_t>(file);
+			if (fuse_reply_create(request, &entry, &reply) != 0) {
+				closeFile(file);
+				forgetNode(entry.ino, 1);
+			}
+		};
+		auto const fail = [=](int error) {
+			// If somebody else was faster, the kernel tries again with this error, and opens the file
+			fuse_reply_err(request, error == EEXIST && !(opened.flags & O_EXCL) ? ESTALE : error);
+		};
 		int error = responses[0].error();
 		Attributes attributes;
 		if (error) {
 			server->forget(fid);
 		} else if ((error = responses[1].error()) != 0) {
 			server->clunk(fid);
-		} else if (responses[2].error() || !readAttributes(responses[3], attributes)) {
+		}
+		bool const isFound = !responses[2].error();
+		bool const isRead = isFound && readAttributes(responses[3], attributes);
+		if (!error && !isRead) {
 			server->clunk(fid);
 			error = EIO;
 		}
-		if (error) {
-			responses[2].error() ? server->forget(nodeFid) : server->clunk(nodeFid);
-			// If somebody else was faster, the kernel tries again with this error, and opens the file
-			fuse_reply_err(request, error == EEXIST && !(opened.flags & O_EXCL) ? ESTALE : error);
+		if (!error) {
+			finish(nodeFid, fid, attributes);
 			return;
 		}
-		auto* node = remember(nodeFid, attributes, since);
-		learnChild(*directory, name, attributes.st_ino, since);
-		place(*node, *directory, name);
-		auto const entry = entryOf(*node, *directory, name);
-		auto* const file = newOpenFile(node, fid);
-		file->flags = static_cast<uint32_t>(opened.flags & O_ACCMODE);
-		openFiles.insert(file);
-		auto reply = opened;
-		reply.fh = reinterpret_cast<uint64_t>(file);
-		if (fuse_reply_create(request, &entry, &reply) != 0) {
-			closeFile(file);
-			forgetNode(entry.ino, 1);
+		isFound ? server->clunk(nodeFid) : server->forget(nodeFid);
+		if (error != EEXIST || responses[1].attempts.empty()) {
+			fail(error);
+			return;
 		}
+		Opening const opening{server->newFid(), static_cast<uint32_t>(opened.flags & O_ACCMODE), mode & 07777};
+		askWhoMade(directory->fid, name, std::move(responses[1].attempts), opening,
+				[=](int problem, uint32_t madeFid, Attributes const& made) {
+			if (problem) {
+				server->clunk(opening.fid);  // It may be open. If not, the server only says so
+				fail(problem);
+			} else {
+				finish(madeFid, opening.fid, made);
+			}
+		});
 	});
 }
 
@@ -2462,25 +2578,32 @@ void makeNode(Question const& request, fuse_ino_t parent, char const* name, Requ
 	changeNames(*directory, name, true);
 	server->send(together(std::move(make), walk(directory->fid, fid, name), getAttrAndWatch(fid)),
 			[=, name = std::string{name}, since = changeCount](Responses& responses) {
-		Attributes attributes;
-		int error = responses[0].error();
-		if (responses[1].error()) {
-			server->forget(fid);
-			fuse_reply_err(request, error ? error : EIO);
-			return;
-		}
-		bool const isRead = readAttributes(responses[2], attributes);
-		// The kernel knew that there was no such name. So it was this request, before the connection was lost
-		if (error == EEXIST && isLink && responses[0].isRepeated && isRead && attributes.st_ino == linked) error = 0;
-		if (error || !isRead) {
-			server->clunk(fid);
-			fuse_reply_err(request, error ? error : EIO);
-		} else {
-			auto* const node = remember(fid, attributes, since);
+		auto const finish = [=](int problem, uint32_t foundFid, Attributes const& attributes) {
+			if (problem) {
+				fuse_reply_err(request, problem);
+				return;
+			}
+			auto* const node = remember(foundFid, attributes, since);
 			learnChild(*directory, name, attributes.st_ino, since);
 			place(*node, *directory, name);
 			if (isDirectory) learnNames(*node, {}, since);
 			confirmEntry(request, node, directory, name);
+		};
+		Attributes attributes;
+		int error = responses[0].error();
+		bool const isFound = !responses[1].error();
+		bool const isRead = isFound && readAttributes(responses[2], attributes);
+		// The kernel knew that there was no such name. So it was this request, before the connection was lost
+		if (error == EEXIST && isLink && responses[0].isRepeated && isRead && attributes.st_ino == linked) error = 0;
+		if (!error && isRead) {
+			finish(0, fid, attributes);
+			return;
+		}
+		isFound ? server->clunk(fid) : server->forget(fid);
+		if (error == EEXIST && !responses[0].attempts.empty()) {
+			askWhoMade(directory->fid, name, std::move(responses[0].attempts), {}, finish);
+		} else {
+			finish(error ? error : EIO, NoFid, {});
 		}
 	});
 }
@@ -3595,14 +3718,45 @@ std::string negotiate(char const* version) {
 	return server->receiveOne() ? answer : std::string{};
 }
 
+/// The version with the promises that this program can use
+std::string versionWith(bool news, bool creations) {
+	return std::string{"9P2000.L+ordered"} + (news ? "+changes" : "") + (creations ? "+creations" : "");
+}
+
+/// Give this connection a name, by which the server knows what it has made after it was lost. The connection before ends
+/// with that, and this waits until the server does nothing for it any more: what it had begun could otherwise come after
+/// what is sent now, and remove or overwrite that. Returns what is wrong, or an empty string.
+std::string nameConnection() {
+	std::random_device random;
+	char name[33];
+	snprintf(name, sizeof(name), "%08x%08x%08x%08x", random(), random(), random(), random());
+	auto const& last = server->lastName();
+	auto const wanted = std::string{"/connection/"} + name + (last.empty() ? "" : "/" + last);
+	auto const end = Clock::now() + SetUpLimit;
+	for (auto pause = std::chrono::milliseconds{1};; pause = std::min(pause * 2, std::chrono::milliseconds{100})) {
+		int error = 0;
+		server->send(together(walk(root.fid, root.fid, wanted)), [&](Responses& responses) {
+			error = responses[0].error();
+		}, {Purpose::Recovery});
+		if (!server->receiveOne()) return "the server does not answer";
+		if (!error) {
+			server->setName(name);
+			return {};
+		}
+		if (error != EBUSY) return std::string{"the server does not take a name for the connection: "} + strerror(error);
+		if (Clock::now() > end) return "the server still works for the connection before";
+		std::this_thread::sleep_for(pause);
+	}
+}
+
 /// Agree on the version and attach the root. The only place that waits for the server. Nothing else may be asked
 /// meanwhile, as the next answer has to be the one that is waited for.
 bool attach(char const* user, char const* tree) {
 	bool isAccepted = false;
-	auto const proposed = options.news ? "9P2000.L+ordered+changes" : "9P2000.L+ordered";
-	auto const answer = options.ordered ? negotiate(proposed) : std::string{};
-	options.ordered = answer == "9P2000.L+ordered" || answer == "9P2000.L+ordered+changes";
-	options.news = options.news && answer == "9P2000.L+ordered+changes";
+	auto const answer = options.ordered ? negotiate(versionWith(options.news, true).c_str()) : std::string{};
+	bool const isNamed = answer == versionWith(true, true) || answer == versionWith(false, true);
+	options.ordered = isNamed || answer == versionWith(true, false) || answer == versionWith(false, false);
+	options.news = options.news && (answer == versionWith(true, true) || answer == versionWith(true, false));
 	if (!options.ordered) {
 		// The server may do things in another order: ask one thing at a time
 		options.batch = false;
@@ -3618,6 +3772,7 @@ bool attach(char const* user, char const* tree) {
 	server->send(together(std::move(Request{Attach}.add(root.fid).add(NoFid).add(user).add(tree).add(NoFid))),
 			[&](Responses& responses) { isAccepted = !responses[0].error(); }, {Purpose::Recovery});
 	if (!server->receiveOne() || !isAccepted) return false;
+	if (isNamed && !nameConnection().empty()) return false;
 	if (options.news) {
 		newsFid = server->newFid();
 		server->send(together(walk(root.fid, newsFid, "/changes")),
@@ -3638,11 +3793,11 @@ bool attach(char const* user, char const* tree) {
 /// The same for a new connection to a server that has to be able to do the same, and with the same fids. Returns what
 /// is wrong, or an empty string.
 std::string attachAgain(char const* user, char const* tree) {
-	std::string const wanted = options.news ? "9P2000.L+ordered+changes"
-		: options.ordered ? "9P2000.L+ordered" : "9P2000.L";
-	auto const answer = negotiate(wanted.c_str());
+	auto const wanted = options.ordered ? versionWith(options.news, false) : std::string{"9P2000.L"};
+	auto const answer = negotiate((options.ordered ? versionWith(options.news, true) : wanted).c_str());
+	bool const isNamed = options.ordered && answer == versionWith(options.news, true);
 	if (answer.empty()) return "the server does not answer";
-	if (answer != wanted) return "the server can not do '" + wanted + "' any more";
+	if (answer != wanted && !isNamed) return "the server can not do '" + wanted + "' any more";
 
 	std::string problem;
 	bool isAnswered = true;
@@ -3661,6 +3816,7 @@ std::string attachAgain(char const* user, char const* tree) {
 	};
 	ask(std::move(Request{Attach}.add(root.fid).add(NoFid).add(user).add(tree).add(NoFid)),
 		"the server refuses the user or the tree");
+	if (isNamed && problem.empty()) problem = nameConnection();
 	if (options.news) ask(walk(root.fid, newsFid, "/changes"), "the server tells no changes");
 	auto found = ask(getAttrAndWatch(root.fid), "can not look at the tree");
 	if (!problem.empty()) return problem;
