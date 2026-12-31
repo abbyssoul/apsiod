@@ -125,7 +125,8 @@ When the server restarts or the network fails, the client connects again, first 
 often, up to every 10 seconds. Programs wait meanwhile, and then go on. The log of the system has a line for each.
 
 - **Files are found again** by their names, and must be the same ones, by the number of their inode. If someone else has
-  removed, renamed or replaced a file meanwhile, programs that have it open get `ESTALE`.
+  removed, renamed or replaced a file meanwhile, programs that have it open get `ESTALE`. A rename by this client that
+  the server has done, but could not confirm any more, is no such case: the file is found by its new name.
 - **What was not answered is sent again**, in the same order. Writes and changes of attributes can be done twice without
   harm. Before the client repeats a removal or a rename, it looks whether that was done already, so nothing that
   somebody has created under the name since is removed.

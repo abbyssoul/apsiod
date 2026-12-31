@@ -291,6 +291,8 @@ struct Removal {
 	uint32_t    directory;  ///< fid
 	std::string name;
 	uint64_t    inode;      ///< What the name was, or 0 if that is not known
+	uint64_t    newDirectory{0};  ///< Inode number, if the file gets another name
+	std::string newName{};
 };
 
 struct Sending {
@@ -496,6 +498,11 @@ public:
 		_freeFids.pop_back();
 		return fid;
 	}
+	/// For what is sent before the requests that wait. One of those can clunk a fid that is free already.
+	uint32_t unusedFid() {
+		std::lock_guard lock{state};
+		return ++_lastFid;
+	}
 	/// The server handles requests in order, so the fid can be used again as soon as this is sent.
 	void clunk(uint32_t fid) {
 		std::vector<Request> request;
@@ -524,6 +531,14 @@ public:
 		std::unordered_set<uint32_t> result;
 		for (auto const& [number, batch] : _unanswered) {
 			for (auto const& request : batch->requests) request.addFids(result);
+		}
+		return result;
+	}
+	/// What the server may have removed or renamed, without a response yet
+	std::vector<Removal> sentRemovals() const {
+		std::vector<Removal> result;
+		for (auto const& [number, batch] : _unanswered) {
+			if (batch->isSent && batch->sending.removal) result.push_back(*batch->sending.removal);
 		}
 		return result;
 	}
@@ -612,7 +627,7 @@ private:
 	/// The first request may have removed the name, and somebody may have made a new file with the same one since.
 	void repeatRemoval(std::shared_ptr<Batch> const& batch) {
 		auto const& removal = *batch->sending.removal;
-		auto const fid = newFid();
+		auto const fid = unusedFid();
 		std::vector<Request> look;
 		look.push_back(std::move(Request{Walk}.add(removal.directory).add(fid).add(uint16_t{1})
 				.add(std::string_view{removal.name})));
@@ -1020,7 +1035,7 @@ struct HeldLock {
 
 /// Where a file is
 struct Place {
-	uint64_t    directory;  ///< Its inode number
+	uint64_t    directory{0};  ///< Its inode number
 	std::string name;
 
 	bool operator==(Place const& other) const { return directory == other.directory && name == other.name; }
@@ -2427,9 +2442,9 @@ void release(Question const& request, fuse_ino_t, fuse_file_info* info) {
 
 /// Remove a name from a directory, by a request for that.
 void replyRemoved(Question const& request, Node const& directory, std::string const& name, Request remove,
-				  std::function<void()> onSuccess) {
+				  std::function<void()> onSuccess, Place const& newPlace = {}) {
 	auto const* const node = lastChild(directory, name);
-	Removal removal{directory.fid, name, node ? node->attributes.st_ino : 0};
+	Removal removal{directory.fid, name, node ? node->attributes.st_ino : 0, newPlace.directory, newPlace.name};
 	server->send(together(std::move(remove)), [=](Responses& responses) {
 		int const error = responses[0].error();
 		if (!error) onSuccess();
@@ -2566,7 +2581,7 @@ void rename(Question const& request, fuse_ino_t parent, char const* name, fuse_i
 			to->children[newName] = {child->second.inode, {}};  // To find the node when it changes again
 			from->children.erase(name);
 		}
-	});
+	}, {to->attributes.st_ino, newName});
 }
 
 void finishDirectory(OpenDirectory* directory) {
@@ -3329,6 +3344,7 @@ constexpr size_t MaxAtOnce = 5000;  ///< Files, as there are only so many tags
 
 struct Recovery {
 	std::deque<std::vector<uint64_t>> levels;  ///< Inode numbers of nodes, with those of directories first
+	std::unordered_set<uint64_t>      asked;   ///< Those that were looked for by their last name
 	size_t                            pending{0};
 	size_t                            stale{0};
 };
@@ -3352,6 +3368,14 @@ std::shared_ptr<Recovery> planRecovery() {
 		node->isStale = true;
 		found.push_back(node);
 	}
+	// If the server has renamed a file, but its answer was lost, only the new name is right. Otherwise the last one is
+	for (auto const& removal : server->sentRemovals()) {
+		auto const each = nodes.find(removal.inode);
+		if (removal.newDirectory == 0 || each == nodes.end() || !each->second) continue;
+		auto& places = each->second->places;
+		Place const place{removal.newDirectory, removal.newName};
+		if (std::find(places.begin(), places.end(), place) == places.end()) places.insert(places.begin(), place);
+	}
 	// Files that are asleep can stay so, but not the directories of others
 	for (size_t i = 0; i < found.size(); ++i) {
 		auto const& places = found[i]->places;
@@ -3360,7 +3384,7 @@ std::shared_ptr<Recovery> planRecovery() {
 			auto const above = nodes.find(place.directory);
 			auto* const directory = above == nodes.end() ? nullptr : above->second;
 			if (!directory || directory->fid != NoFid) continue;
-			setAwake(*directory, server->newFid());
+			setAwake(*directory, server->unusedFid());
 			directory->isStale = true;
 			found.push_back(directory);
 		}
@@ -3439,13 +3463,34 @@ void recoverOpen(std::shared_ptr<Recovery> const& plan) {
 	if (--plan->pending == 0) finishRecovery(plan);
 }
 
-/// Files that were not found can have other names. All directories have been found, if they are there.
+/// Where the last name of a file is, if the server knows that directory
+Node const* directoryOf(Node const& node) {
+	if (node.places.empty()) return nullptr;
+	auto const found = nodes.find(node.places.back().directory);
+	auto const* const directory = found == nodes.end() ? nullptr : found->second;
+	return directory && !directory->isStale && directory->fid != NoFid ? directory : nullptr;
+}
+
+/// Files that were not found can have other names. A directory that is found by another one has files below it, so they
+/// are looked for before any other name is tried, and directories before files.
 void lookElsewhere(Recovery& plan) {
 	std::vector<uint64_t> next;
+	std::vector<Node*> directories;
+	std::vector<Node*> files;
 	for (auto const& [inode, node] : nodes) {
-		if (!node || !node->isStale || node->places.size() < 2) continue;
-		node->places.pop_back();
-		next.push_back(inode);
+		if (!node || !node->isStale) continue;
+		if (plan.asked.count(inode) == 0 && directoryOf(*node)) {
+			next.push_back(inode);
+		} else if (node->places.size() > 1) {
+			(S_ISDIR(node->attributes.st_mode) ? directories : files).push_back(node);
+		}
+	}
+	if (next.empty()) {
+		for (auto* const node : directories.empty() ? files : directories) {
+			node->places.pop_back();
+			plan.asked.erase(node->attributes.st_ino);
+			next.push_back(node->attributes.st_ino);
+		}
 	}
 	for (size_t at = 0; at < next.size(); at += MaxAtOnce) {
 		auto const end = next.begin() + static_cast<std::ptrdiff_t>(std::min(at + MaxAtOnce, next.size()));
@@ -3467,12 +3512,13 @@ void recoverNodes(std::shared_ptr<Recovery> const& plan) {
 	++plan->pending;
 	for (auto const inode : level) {
 		auto const found = nodes.find(inode);
-		if (found == nodes.end() || !found->second || found->second->places.empty()) continue;  // Forgotten meanwhile
+		if (found == nodes.end() || !found->second) continue;  // Forgotten meanwhile
 		auto const* const node = found->second;
-		auto const parent = nodes.find(node->places.back().directory);
-		if (parent == nodes.end() || !parent->second || parent->second->isStale || parent->second->fid == NoFid) continue;
+		auto const* const parent = directoryOf(*node);
+		if (!parent) continue;
+		plan->asked.insert(inode);
 		auto const fid = node->fid;
-		sendRecovery(plan, together(walk(parent->second->fid, fid, node->places.back().name), getAttrAndWatch(fid)),
+		sendRecovery(plan, together(walk(parent->fid, fid, node->places.back().name), getAttrAndWatch(fid)),
 				[=](Responses& responses) {
 			if (responses[0].error()) return;
 			Attributes attributes;

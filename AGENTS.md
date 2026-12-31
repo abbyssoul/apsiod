@@ -59,6 +59,8 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
 - The kernel can miss a new size of a file: it ignores the answer to `stat` for itself if `notify_inval_inode` comes in
   between, and then reads nothing. So it gets the size before a lock is granted, and remembers no attributes of files that
   were locked. SQLite failed in one of 40 runs. `test_growing_while_others_lock` finds it within a second.
+- When `mount.9pfuse` connects again, requests that wait can still clunk fids that count as free. So whatever is sent before
+  them needs `unusedFid`, not `newFid`: a directory lost its fid that way, and programs in it got `ESTALE`.
 - Only an answer to the kernel's own question makes a file shorter for it. `notify_inval_inode` does not, so programs
   appended behind the end. `correctSize` has a second process ask before a lock is granted. Never use the mount in the
   client's own process: killed while it waits there, it can not end, and the mount hangs.

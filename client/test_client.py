@@ -422,7 +422,7 @@ class Fuse9pTest(MountTestCase):
             self.assertEqual((160, 159), base.execute("select count(*), max(number) from numbers").fetchone())
 
     def test_growing_while_others_lock(self):
-        """Programs of a mount lock a file at the same time that was empty before, or is now. They read what is there."""
+        """Programs of a mount lock a file at the same time that was or is empty. They read what is there."""
         first, second = self.two_mounts()
         put(self.there("file"), b"")
         script = """
@@ -1105,11 +1105,11 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         settings["listen"] = f"tls:127.0.0.1:{self.port}"
         self.daemon = self.start(settings, name=f"again{self.starts}.conf")
 
-    def relay(self, *options):
+    def relay(self, *options, number=0):
         relay = Relay(self.port)
         self.relays.append(relay)
         self.addCleanup(relay.close)
-        self.mount_from(relay.port, options=options)
+        self.mount_from(relay.port, f"mount{number or ''}", options=options)
         return relay
 
     program = program
@@ -1305,6 +1305,37 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
             os.fsync(synced.fileno())
         self.assertEqual(b"12", get(self.there("file")))
 
+    def test_files_closed_while_it_was_away(self):
+        """Their fids are free then, but the server is told later. Directories that have to be found again, as something
+        in them is open, must not get those."""
+        relay = self.relay(ManyFilesTest.FEW)
+        os.makedirs(self.there("a/b"))
+        os.mkdir(self.there("others"))
+        for name in ("a/b/file", *(f"others/{index}" for index in range(100))):
+            put(self.there(name), b"content")
+        held = [os.open(self.here(name), os.O_PATH) for name in ("a", "a/b")]
+        with open(self.here("a/b/file"), "rb") as file:
+            for index in range(100):  # Now the client has given both directories back
+                get(self.here(f"others/{index}"))
+            others = [open(self.here(f"others/{index}"), "rb")  # pylint: disable=consider-using-with
+                      for index in range(20)]
+            time.sleep(1.2)  # The kernel remembers for a second
+            relay.refuses.set()
+            relay.cut()
+            time.sleep(0.3)
+            for each in others:
+                each.close()
+            time.sleep(0.3)
+            relay.refuses.clear()
+            try:
+                self.assertEqual(["b"], os.listdir(f"/proc/self/fd/{held[0]}"))
+                self.assertEqual(["file"], os.listdir(f"/proc/self/fd/{held[1]}"))
+                os.close(os.open("new", os.O_CREAT | os.O_WRONLY, dir_fd=held[1]))
+                self.assertEqual(b"content", file.read())
+            finally:
+                for each in held:
+                    os.close(each)
+
     def test_waiting_programs_can_be_ended(self):
         relay = self.relay()
         put(self.here("file"), b"1" * 100)
@@ -1416,6 +1447,52 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
             relay.refuses.clear()
             os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             self.assertEqual(b"12345", file.read(5))
+
+    def test_renames_without_an_answer(self):
+        """The server has done it, but the client does not know. What is open goes on, also below a directory."""
+        cases = [(old, new, file, moved, passes) for passes in range(3) for old, new, file, moved in (
+            ("one", "two", "one", "two"),
+            ("one", "target", "one", "target"),
+            ("one", "other/two", "one", "other/two"),
+            ("d", "e", "d/a/b/file", "e/a/b/file"),
+            ("d/a", "other/a", "d/a/b/file", "other/a/b/file"))]
+        lost = set()
+        for number, (old, new, file, moved, passes) in enumerate(cases):
+            with self.subTest(old=old, new=new, passes=passes):
+                # The kernel is told that it may remember, so that little is sent but the rename
+                relay = self.relay("--kernel-time=5", "--timeout=5", number=number)
+                top = f"t{number}"
+                os.makedirs(self.here(f"{top}/d/a/b"))
+                os.mkdir(self.here(f"{top}/other"))
+                for name in ("one", "target", "d/a/b/file"):
+                    put(self.here(f"{top}/{name}"), b"12")
+                with open(self.here(f"{top}/{file}"), "r+b", buffering=0) as opened:
+                    renamer = self.program("""
+                        os.chdir(sys.argv[1])
+                        for name in sys.argv[2:]: os.path.exists(name)
+                        say("go")
+                        input()
+                        os.rename(*sys.argv[2:])
+                        say("done")""", self.here(top), old, new)
+                    self.assertEqual("go\n", renamer.stdout.readline())
+                    relay.refuses.set()
+                    relay.passes = passes  # The kernel can ask before what the names are. One of these is the rename
+                    relay.loses.set()
+                    renamer.stdin.write("\n")
+                    renamer.stdin.flush()
+                    time.sleep(0.4)
+                    if renamer.poll() is None and not os.path.exists(self.there(f"{top}/{old}")):
+                        lost.add((old, new))
+                    relay.cut()
+                    relay.refuses.clear()
+                    self.assertEqual("done\n", renamer.communicate(timeout=20)[0])
+                    opened.seek(2)
+                    opened.write(b"34")
+                    self.assertEqual(4, os.fstat(opened.fileno()).st_size)
+                    self.assertEqual(b"1234", os.pread(opened.fileno(), 10, 0))
+                self.assertEqual(b"1234", get(self.there(f"{top}/{moved}")))
+                self.assertEqual(b"1234", get(self.here(f"{top}/{moved}")))
+        self.assertEqual({(case[0], case[1]) for case in cases}, lost, "the test has to lose the answer")
 
     def is_free_there(self, how):
         """Whether somebody else can lock the file."""
