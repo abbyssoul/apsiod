@@ -21,6 +21,7 @@ import contextlib
 import errno
 import fcntl
 import glob
+import math
 import os
 import random
 import re
@@ -47,6 +48,7 @@ import test_apsiod  # noqa: E402
 
 FUSE9P = os.environ.get("FUSE9P", os.path.join(HERE, "../build/Release/bin/mount.9pfuse"))
 OPTIONS = os.environ.get("OPTIONS", "").split()
+RECORDS_PER_KEY = next((int(each.split("=")[1]) for each in OPTIONS if each.startswith("--records-per-key=")), 1 << 22)
 HAS_NEWS = not {"--no-news", "--no-ordered"} & set(OPTIONS)
 # Seconds after which the client asks for names and attributes again, or has learned of a change
 REMEMBERED = 1.3 if HAS_NEWS else 3.3
@@ -90,6 +92,27 @@ def received(port):
     return sum(int(count) for count in re.findall(r"bytes_received:(\d+)", sockets))
 
 
+# Size of a TLS record with new keys, without its header. No message of 9P is as short
+NEW_KEYS = 5 + 1 + 16
+
+
+class NewKeys:
+    """Counts the changes of keys in what one side sends."""
+
+    def __init__(self):
+        self.count = 0
+        self.rest = b""
+
+    def look(self, data):
+        self.rest += data
+        at = 0
+        while len(self.rest) >= at + 5 and len(self.rest) >= at + 5 + (
+                size := int.from_bytes(self.rest[at + 3:at + 5], "big")):
+            self.count += self.rest[at] == 23 and size == NEW_KEYS
+            at += 5 + size
+        self.rest = self.rest[at:]
+
+
 class SlowAnswers:
     """Passes one connection on to a port of this computer. It can hold the messages of the server back."""
 
@@ -115,7 +138,7 @@ class SlowAnswers:
         with self.server.makefile("rb") as stream:
             while len(head := stream.read(5)) == 5:
                 body = stream.read(int.from_bytes(head[3:], "big"))
-                if self.holds.is_set():
+                if self.holds.is_set() and len(body) != NEW_KEYS:
                     self.passes.acquire()
                 self.client.sendall(head + body)
 
@@ -834,8 +857,11 @@ class NewsTest(Fuse9pTest):
         before = count_requests(self.port)
         for index in range(30):
             get(self.here(f"d/f{index}"))
-        # Opening asks the server. Closing sends a message without waiting
-        self.assertLessEqual(count_requests(self.port) - before, 2 * 30 + 2)
+        # Opening asks the server. Closing sends a message without waiting. New keys are sent on their own, and the
+        # client counts up to three records for a request with its answer
+        requests = 2 * 30 + 2
+        new_keys = math.ceil(3 * requests / RECORDS_PER_KEY) if RECORDS_PER_KEY < 1000 else 0
+        self.assertLessEqual(count_requests(self.port) - before, requests + new_keys)
 
     def test_changes_by_others_are_seen(self):
         self.tree()
@@ -1017,6 +1043,7 @@ class Relay:
         self.next_passes = None  # Answers of the next connection until it is cut
         self.pairs = []
         self.count = 0
+        self.keys = {}  # NewKeys of what the last connection sends. The keys of this are whether it is an answer
         self.kept = set()
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -1053,8 +1080,10 @@ class Relay:
         left = None
         if is_answer:
             left, self.next_passes = self.next_passes, None
+        keys = self.keys[is_answer] = NewKeys()
         try:
             while data := source.recv(1 << 18):
+                keys.look(data)
                 if left is not None:
                     if left == 0:
                         break
@@ -1387,6 +1416,28 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         relay.refuses.clear()
         self.assertEqual("100\n", patient.communicate(timeout=20)[0])
         self.assertEqual(b"1" * 100, get(self.here("d/file")))
+
+    def test_keys_are_renewed(self):
+        """Both sides take new keys now and then, and nothing else changes."""
+        relay = self.relay("--records-per-key=30")
+        # In programs of their own, as one that waits for an answer that never comes can not be stopped
+        user = self.program("""
+            os.chdir(sys.argv[1])
+            data = os.urandom(3_000_000)
+            for turn in range(4):  # From the first large answer on, the kernel of the server can encrypt
+                with open("large", "wb") as file: file.write(data)
+                with open("large", "rb") as file:
+                    os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    if file.read() != data: say("wrong")
+                for index in range(60):
+                    with open(f"s{index}", "w") as file: file.write(str(index))
+                    with open(f"s{index}") as file:
+                        if file.read() != str(index): say("wrong")
+            say("done")""", self.mount)
+        self.assertEqual("done\n", user.communicate(timeout=60)[0])
+        self.assertEqual(1, relay.count, "the connection must not end")
+        for is_answer in (False, True):
+            self.assertGreater(relay.keys[is_answer].count, 10, is_answer)
 
     def test_certificate_is_renewed(self):
         """The server ends the connection when the certificate expires. With a new one, all goes on."""

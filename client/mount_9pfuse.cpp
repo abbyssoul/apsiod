@@ -110,6 +110,7 @@ struct Options {
 	bool     verbose{false};
 	unsigned reconnect{300};   ///< Seconds that programs wait for a lost server, 0 to end the mount instead
 	unsigned maxFids{48 * 1024};  ///< Files that the server has to know at a time, see makeRoom(). apsiod allows 65,536
+	unsigned recordsPerKey{1U << 22};  ///< How many TLS records both sides send before they change their keys
 	unsigned spin{1000};       ///< Microseconds to look for a response before sleeping, 0 to sleep at once
 } options;
 
@@ -317,6 +318,7 @@ public:
 		_ssl = ssl;
 		_fd = fd;
 		_hasFailed = false;
+		_records = 0;
 		_name.clear();
 	}
 
@@ -756,6 +758,19 @@ private:
 		return waitLocked();
 	}
 
+	/// Records that were sent or received, about. Each message of the server is at least one.
+	void countRecords(size_t size) { _records += size / 16384 + 1; }
+
+	/// A key of AES-GCM is good for 2^24.5 records (RFC 8446, 5.5). Long before that, this side takes new ones, and has
+	/// the server do the same. To be called right before something is sent, as they go with that.
+	void renewKeys() {
+		if (_records < options.recordsPerKey) return;
+		ERR_clear_error();
+		// It fails as long as a record was only sent in part. Then it is done later
+		if (SSL_key_update(_ssl, SSL_KEY_UPDATE_REQUESTED) == 1) _records = 0;
+		ERR_clear_error();
+	}
+
 	bool read(char* data, size_t size) {
 		std::lock_guard lock{_sslMutex};
 		while (size > 0) {
@@ -765,6 +780,7 @@ private:
 			if (result <= 0 && !wait(result)) return false;
 			data += done;
 			size -= done;
+			countRecords(done);
 		}
 		return true;
 	}
@@ -783,6 +799,8 @@ private:
 	/// Never waits, as it is called with 'state' locked: a server that can not send its responses would not read this.
 	void write(std::string const& data) {
 		std::lock_guard lock{_sslMutex};
+		countRecords(data.size());
+		if (_unsent.empty()) renewKeys();
 		auto const done = _unsent.empty() ? writeSome(data.data(), data.size()) : 0;
 		if (done == data.size()) return;
 		_unsent.append(data, done, data.npos);
@@ -790,6 +808,7 @@ private:
 	}
 
 	SSL*                 _ssl{nullptr};
+	size_t               _records{0};  ///< Since the last change of keys. Protected by _sslMutex
 	std::atomic<int>     _fd{-1};
 	std::mutex           _sslMutex;  ///< The last one to be locked
 	std::string          _unsent;
@@ -3853,7 +3872,9 @@ int connectTo(Settings const& settings, error* e) {
 		return -1;
 	}
 	SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-	SSL_clear_mode(ssl, SSL_MODE_AUTO_RETRY);
+	// The default. Without it, new keys and an answer that arrive together look as if there was nothing to read.
+	// But OpenSSL has both already, so the network would be waited for in vain
+	SSL_set_mode(ssl, SSL_MODE_AUTO_RETRY);
 	SSL_set_read_ahead(ssl, 1);
 	SSL_set_default_read_buffer_len(ssl, 256 * 1024);
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -3956,8 +3977,8 @@ constexpr helper_option KnownOptions[] = {
 	{"allow_other", 0}, {"allow-other", 0}, {"foreground", 0}, {"debug", 0}, {"sync-on-close", 0},
 	{"no-batch", 0}, {"no-prefetch", 0}, {"no-write-behind", 0}, {"no-known-names", 0}, {"no-open-ahead", 0},
 	{"no-server-checks", 0}, {"no-ordered", 0}, {"no-news", 0},
-	{"reconnect", 1}, {"max-fids", 1}, {"spin", 1}, {"window", 1}, {"timeout", 1}, {"remember", 1}, {"silence", 1},
-	{"kernel-time", 1},
+	{"reconnect", 1}, {"max-fids", 1}, {"records-per-key", 1}, {"spin", 1}, {"window", 1}, {"timeout", 1},
+	{"remember", 1}, {"silence", 1}, {"kernel-time", 1},
 	{nullptr, 0}
 };
 
@@ -4014,6 +4035,7 @@ int setOption(void* context, char const* text, char const* value, error* e) {
 	else if (name == "no-news") options.news = false;
 	else if (name == "reconnect") return setNumber(options.reconnect, text, value, 7 * 86400, e);
 	else if (name == "max-fids") return setMaxFids(value, e);
+	else if (name == "records-per-key") return setNumber(options.recordsPerKey, text, value, 1U << 24, e);
 	else if (name == "spin") return setNumber(options.spin, text, value, 1'000'000, e);
 	else if (name == "window") return setNumber(options.window, text, value, 64, e);
 	else if (name == "timeout") return setSeconds(options.timeout, name, value, e);

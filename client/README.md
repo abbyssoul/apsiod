@@ -59,6 +59,7 @@ All options are in the manual page. These matter for speed, and can be given wit
 | `--no-news` | Do not ask for news about changes. Then `--timeout` is for all files |
 | `--timeout=S` | How long to remember files that are not watched, 3 seconds by default |
 | `--spin=US` | Microseconds to watch for an answer before sleeping, 1000 by default, 0 for never |
+| `--records-per-key=N` | After how many TLS records both sides change their keys, 4194304 by default. For tests |
 | `--max-fids=N` | Files that the server has to know at a time, 49152 by default |
 | `--window=N` | Blocks to read ahead, 0 for none |
 | `--no-batch`, `--no-prefetch`, `--no-write-behind`, `--no-known-names`, `--no-open-ahead` | Do without one of the ideas, to measure it |
@@ -120,6 +121,11 @@ Locks of `fcntl` and of `flock` count for all clients of the server, but not for
 - **Both kinds are independent of each other**, as on a local disk: a program can take both. The kernel's 9P client makes
   one kind of them. So a `flock` there conflicts with either kind here.
 - A mount can have 256 locks at a time. That is a limit of the server, and more give `ENOLCK`.
+
+## Long connections
+
+After 4 million TLS records of both sides together, 64 GiB at most, the client takes new keys, and has the server do the
+same. TLS 1.3 wants that long before a key has encrypted 389 GB. It takes microseconds, and programs do not notice.
 
 ## A lost connection
 

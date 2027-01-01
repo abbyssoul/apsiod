@@ -157,12 +157,13 @@ All files are absolute paths.
 .BR tls-kernel: " yes" | no
 Whether the kernel may encrypt what is sent to clients that read large files,
 instead of the daemon, by default yes.
-It does so from the first answer of 128 KiB on, if its module
+It does so from the first answer of 128 KiB on, if it is Linux 6.14 or newer and its module
 .B tls
 is loaded, which the services take care of.
+Older ones can not change keys during a connection, as clients want it now and then, so the daemon encrypts there.
 Then large reads go from the disk to the network without a copy.
 What arrives is always decrypted by the daemon.
-The log tells when the kernel begins.
+The log tells when the kernel begins, or at the start why it does not.
 .SH LIMITS
 .TP
 .BI max-clients: " number"

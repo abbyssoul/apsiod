@@ -147,6 +147,11 @@ The mount can have any number of files, but beyond this it takes longer to use o
 .B apsiod
 allows 65536.
 Lower this for a server that allows fewer.
+.TP
+.BI records\-per\-key= number
+After how many TLS records in both directions together the keys of the connection are changed,
+by default 4194304, which is 64 GiB at most.
+Only useful for tests.
 .SH FLAGS
 .TP
 .BR \-f ", " \-\-dry\-run
