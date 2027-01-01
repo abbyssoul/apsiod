@@ -1361,12 +1361,12 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
             file = os.open(sys.argv[1], os.O_RDONLY)
             say("open")
             input()
-            time.sleep(1.5)  # Until then, the kernel may know the size
             say("go")
             say(os.fstat(file).st_size)""", self.here("d/file"))
         self.assertEqual("open\n", patient.stdout.readline())
         relay.refuses.set()
         relay.cut()
+        time.sleep(REMEMBERED)  # Or some would get an answer from what the client knows, such as that there is no such file
         patient.stdin.write("\n")
         patient.stdin.flush()
         scripts = ("os.stat(sys.argv[1])", "open(sys.argv[1]).read()", "os.unlink(sys.argv[1] + 'x')",
