@@ -243,6 +243,9 @@ With a gateway, use `apsiod-gateway` for certificates, and `apsiod-user@alice.se
 
 - **Renew a certificate:** replace the file, then `sudo systemctl reload apsiod@alice`. If the new files are wrong, the
   daemon goes on with the old ones and says so in the log.
+- **When the certificate of a user expires,** their connections end, and new ones are refused, unless their key is in
+  `tls-pinned-keys`. `mount.9pfuse` reads its files again for each connection: with a new certificate in the same place,
+  it goes on, and programs only had to wait. A mount of `mount.9ps` has to be made again.
 - **Refuse a user:** add their certificate to the list in `tls-revoked`, or remove their line from `tls-pinned-keys`, and
   reload. Their connections end. A list expires, and then everybody is refused, so renew it in time.
 - **Change another setting:** check, then `sudo systemctl restart apsiod@alice`. Clients have to mount again.

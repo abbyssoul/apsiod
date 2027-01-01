@@ -36,17 +36,17 @@ jobs:
       CXX: ${{ matrix.config.cxx }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
       - run: python -m pip install conan==2.34.0
       - run: conan profile detect --force
 
       - name: Cache Conan packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.conan2/p
           key: conan-2.34-${{ matrix.config.runner }}-${{ matrix.config.cxx }}-23-${{ matrix.build_type }}-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
@@ -79,10 +79,10 @@ jobs:
       CC: gcc
       CXX: g++
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
       - run: python -m pip install conan==2.34.0 ninja==1.13.0
@@ -90,7 +90,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fuse3
 
       - name: Cache Conan packages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.conan2/p
           key: conan-2.34-client-23-Release-${{ hashFiles('conanfile.py', 'ci/export-deps.sh') }}
@@ -116,10 +116,10 @@ jobs:
       CC: clang
       CXX: clang++
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.12'
       - run: python -m pip install conan==2.34.0 ninja==1.13.0

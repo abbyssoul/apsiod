@@ -12,6 +12,7 @@ TLS. Linux mounts them with [`mount.9pfuse`](client/README.md), as any user, or
 [`mount.9ps`](https://github.com/abbyssoul/9p-serial), with the 9P client of the kernel.
 
 > **Experimental.** It works, but it is new, and nobody else has reviewed its security yet.
+> [Report a vulnerability](SECURITY.md).
 
 - **Always encrypted.** The network gets TLS 1.3 or nothing. Both sides have certificates, or users can be known by
   their keys, like with SSH.

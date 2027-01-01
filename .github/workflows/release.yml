@@ -32,7 +32,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - id: version
         env:
           VERSION: ${{ inputs.version }}
@@ -65,12 +65,12 @@ jobs:
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # The directory belongs to root of the container, so the cache is an archive of its own
-      - uses: actions/cache@v6
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: conan-cache.tar.zst
-          key: release-${{ matrix.arch }}-${{ hashFiles('conanfile.py', 'ci/*.sh', 'packaging/build.sh') }}
+          key: release-${{ matrix.arch }}-${{ hashFiles('conanfile.py', 'ci/*.sh', 'packaging/build.sh', 'packaging/conan.lock') }}
       - name: Build and test
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
@@ -79,7 +79,7 @@ jobs:
           [ ! -f conan-cache.tar.zst ] || sudo tar -C build/cache -xf conan-cache.tar.zst
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) packaging/container.sh "$VERSION"
           [ -f conan-cache.tar.zst ] || sudo tar -C build/cache --zstd -cf conan-cache.tar.zst .
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: packages-${{ matrix.arch }}
           path: build/packages/*
@@ -104,8 +104,8 @@ jobs:
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: packages-${{ matrix.arch }}
           path: packages
@@ -121,8 +121,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           pattern: packages-*
           path: packages
@@ -131,7 +131,7 @@ jobs:
         working-directory: packages
         run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       # Whoever downloads a file can check that it was built here: gh attestation verify <file> --repo abbyssoul/apsiod
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: packages/*
       - name: Make the release

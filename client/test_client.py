@@ -1388,6 +1388,24 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         self.assertEqual("100\n", patient.communicate(timeout=20)[0])
         self.assertEqual(b"1" * 100, get(self.here("d/file")))
 
+    def test_certificate_is_renewed(self):
+        """The server ends the connection when the certificate expires. With a new one, all goes on."""
+        certificates = test_apsiod.CERTIFICATES
+        certificates.renew("renewed", 4)
+        self.mount_from(self.port, options=(f"--cert={certificates['renewed.crt']}",
+                                            f"--key={certificates['renewed.key']}"))
+        put(self.here("file"), b"before")
+        with open(self.here("file"), "r+b", buffering=0) as file:
+            time.sleep(6)
+            reader = self.program("say('file' in os.listdir(sys.argv[1]))", self.mount)
+            time.sleep(1)
+            self.assertIsNone(reader.poll(), "the connection has to end")
+            certificates.renew("renewed", 3600)
+            self.assertEqual("True\n", reader.communicate(timeout=30)[0])
+            file.seek(0, os.SEEK_END)
+            file.write(b", after")
+        self.assertEqual(b"before, after", get(self.there("file")))
+
     def test_gives_up_and_comes_back(self):
         relay = self.relay("--reconnect=2")
         put(self.here("file"), b"1")

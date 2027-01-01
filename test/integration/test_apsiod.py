@@ -73,6 +73,7 @@ class Certificates:
         self.issue("other", "users", "email:nobody@example.org", "clientAuth")
         self.issue("stranger", "users", f"email:{USER.pw_name}@example.com", "clientAuth")
         self.issue("foreign", "servers", f"email:{USER.pw_name}@example.org", "clientAuth")
+        self.issue("renewed", "users", f"email:{USER.pw_name}@example.org", "clientAuth")
 
     def __getitem__(self, name):
         return os.path.join(self.directory, name)
@@ -89,6 +90,24 @@ class Certificates:
         self.openssl("x509", "-req", "-in", self["request"], "-days", "2", "-CA", self[f"{authority}.crt"],
                      "-CAkey", self[f"{authority}.key"], "-CAcreateserial", "-extfile", self["extensions"],
                      "-out", self[f"{name}.crt"])
+
+    def renew(self, name, seconds):
+        """Issue another certificate for the key of a user, which expires so soon. 'openssl x509' only knows days."""
+        with open(self["renew.conf"], "w", encoding="ascii") as file:
+            file.write(f"[ca]\ndefault_ca=x\n[x]\ndatabase={self['issued']}\nnew_certs_dir={self.directory}\n"
+                       "rand_serial=yes\nunique_subject=no\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n")
+        with open(self["issued"], "w", encoding="ascii"):
+            pass
+        with open(self["extensions"], "w", encoding="ascii") as file:
+            file.write(f"subjectAltName=email:{USER.pw_name}@example.org\nextendedKeyUsage=clientAuth\n")
+        self.openssl("req", "-new", "-key", self[f"{name}.key"], "-subj", f"/CN={name}", "-out", self["request"])
+        now = time.time()
+        begin, end = (time.strftime("%Y%m%d%H%M%SZ", time.gmtime(at)) for at in (now - 3600, now + seconds))
+        made = self[f"{name}.new"]
+        self.openssl("ca", "-config", self["renew.conf"], "-batch", "-notext", "-cert", self["users.crt"],
+                     "-keyfile", self["users.key"], "-in", self["request"], "-startdate", begin, "-enddate", end,
+                     "-extfile", self["extensions"], "-out", made)
+        os.replace(made, self[f"{name}.crt"])
 
     def revocation_list(self, path, *revoked):
         """Write the list of certificates of users that are not valid any more."""

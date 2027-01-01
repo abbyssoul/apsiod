@@ -28,6 +28,8 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 # To share a directory read-only: ReadOnlyPaths=
 ProtectSystem=full
+# It needs to know nothing about the processes of others
+ProtectProc=invisible
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectClock=yes

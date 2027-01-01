@@ -21,7 +21,7 @@ apt-get update -q
 apt-get install -qy --no-install-recommends gcc-13 g++-13 > /dev/null
 # Meson, for libfuse on arm64, does not use $CC but "gcc"
 update-alternatives --quiet --install /usr/bin/gcc gcc /usr/bin/gcc-13 100 --slave /usr/bin/g++ g++ /usr/bin/g++-13
-python3 -m pip install --quiet conan==2.34.0 ninja==1.13.0
+python3 -m pip install --quiet --require-hashes --only-binary :all: -r "$source/packaging/requirements.txt"
 
 export CC=gcc-13 CXX=g++-13 CONAN_HOME=/cache/conan DEPS_WORK=/cache/deps
 git config --global --add safe.directory '*'
@@ -37,9 +37,24 @@ helper=$(bash ci/fetch-mount-helper.sh)
 
 # OpenSSL looks for the settings and the authorities of the system where Debian has them, and others have links to there.
 # The default is a directory of the build, which means nothing on another computer, or something else
-conan install . --version="$version" --build=missing -s build_type=Release -s compiler.cppstd=23 \
-    -o "&:with_client=True" -o "openssl/*:openssldir=/etc/ssl" \
-    -c "lib*/*:tools.build:skip_test=True"
+options=(--version="$version" -s build_type=Release -s compiler.cppstd=23 -o "&:with_client=True"
+    -o "openssl/*:openssldir=/etc/ssl" -c "lib*/*:tools.build:skip_test=True")
+
+# Nobody can give us another version of a library than the one that we have looked at. "partial" is for our own, whose
+# commits are in ci/export-deps.sh. To take newer ones: UPDATE_LOCK=1 packaging/container.sh <version>
+if [[ -n ${UPDATE_LOCK:-} ]]; then
+    locks=()
+    for processor in x86_64 armv8; do
+        conan lock create . "${options[@]}" --build=missing -s:a arch=$processor --lockfile="" \
+            --lockfile-out="$work/$processor.lock"
+        locks+=("$work/$processor.lock")
+    done
+    python3 packaging/check-lock.py --update packaging/conan.lock "${locks[@]}"
+    cp packaging/conan.lock "$results"
+fi
+conan install . "${options[@]}" --build=missing --lockfile=packaging/conan.lock --lockfile-partial \
+    --lockfile-out="$work/used.lock"
+python3 packaging/check-lock.py packaging/conan.lock "$work/used.lock"
 
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$source" log -1 --format=%ct 2>/dev/null || date +%s)}
 build=build/Release

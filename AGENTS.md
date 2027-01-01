@@ -54,6 +54,11 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
   (or `DEPS_SOURCE=.. bash ci/export-deps.sh` to use sibling checkouts). Export again after changing a sibling.
 - `client/` holds the clients for Linux: `mount.9pfuse` (FUSE) and `mount.9ps` (for the kernel's 9P driver, from 9p-serial at
   the commit in `ci/fetch-mount-helper.sh`). They are GPL, the daemon is not: never link code of `client/` into it.
+- What goes into packages is fixed: `packaging/conan.lock`, `packaging/requirements.txt`, the commits in `ci/export-deps.sh`, and
+  actions by commit. A new library of somebody else makes the build fail until the lock file is updated, see
+  `docs/releasing.md`. Never use an action by its tag: whoever owns it can move that.
+- The units for users must not set `UMask=0077`: new files would get mode 600 whatever the client asked for. Nor
+  `MemoryMax`: `MemoryGuard` does not look at it, so systemd would end the daemon for all clients.
 - Packages are built in Ubuntu 22.04, so that they need no newer glibc, see `docs/releasing.md`. After changes to
   `packaging/`, `systemd/` or install rules, run `packaging/test-install.sh`, one at a time: systemd in several containers
   runs out of the user's inotify instances. An update must never restart a service: that ends the mounts of all clients.
