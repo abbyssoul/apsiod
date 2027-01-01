@@ -1,3 +1,7 @@
+**Experimental.** Nobody but the author has reviewed the security of apsiod yet. Do not let it be the only thing between the
+internet and files that matter. Please [report vulnerabilities](https://github.com/abbyssoul/apsiod/blob/main/SECURITY.md)
+in private.
+
 Packages for Linux on x86_64 and arm64, with glibc 2.35 or newer.
 
 | | Debian, Ubuntu, Raspberry Pi OS (64 bit) | Any other |
