@@ -6,12 +6,13 @@ to the Conan cache first: see ci/export-deps.sh.
 """
 import os
 import re
+from pathlib import Path
 
 from conan import ConanFile
 from conan.errors import ConanInvalidConfiguration
 from conan.tools.build import can_run, check_min_cppstd
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
-from conan.tools.files import copy
+from conan.tools.files import copy, save
 from conan.tools.scm import Git, Version
 
 required_conan_version = ">=2.0"
@@ -79,7 +80,7 @@ class ApsiodConan(ConanFile):
         self.requires("libmetriq/[>=0.1 <1, include_prerelease]")
         if self.options.with_client:
             self.requires("libfuse/3.18.2")
-            self.requires("openssl/[>=3.0 <4]")
+            self.requires("openssl/[>=3.5.10 <3.6]")
 
     def validate(self):
         if self.settings.os != "Linux":
@@ -109,6 +110,28 @@ class ApsiodConan(ConanFile):
         tc.generate()
 
         CMakeDeps(self).generate()
+        self._collect_licenses("daemon", "apsiod", lambda name: name != "libfuse")
+        if self.options.with_client:
+            self._collect_licenses("client", "apsiod-client", lambda name: name in ("libfuse", "openssl", "zlib"))
+
+    def _collect_licenses(self, component, package, is_used):
+        """
+        The programs contain these libraries, and most licenses want their text to go with them. That of Asio does not for
+        programs. It is missing here, as Conan does not show headers that only a library uses.
+        """
+        parts = []
+        # Libraries for tests are not in the programs
+        found = {str(each.ref): each for need, each in self.dependencies.host.items() if not need.test}
+        for name, library in sorted(found.items()):
+            if not is_used(library.ref.name):
+                continue
+            files = sorted(path for path in (Path(library.package_folder) / "licenses").rglob("*") if path.is_file())
+            if not files:
+                raise ConanInvalidConfiguration(f"{name} has no license text, which {package} has to contain")
+            texts = [path.read_text(encoding="utf-8", errors="replace").strip("\n") for path in files]
+            parts.append("\n\n".join([f"{'=' * 80}\n{library.ref.name} {library.ref.version}\n{'=' * 80}", *texts]))
+        save(self, str(Path(self.generators_folder) / "licenses" / component / "THIRD-PARTY-LICENSES"),
+             f"{package} contains these libraries.\n\n" + "\n\n\n".join(parts) + "\n")
 
     def build(self):
         cmake = CMake(self)

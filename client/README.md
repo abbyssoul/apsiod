@@ -144,7 +144,9 @@ often, up to every 10 seconds. Programs wait meanwhile, and then go on. The log 
   the two apart. Programs that never call `fsync` do not learn of it.
 - **After 300 seconds**, or `reconnect=S`, programs get `EIO`. The client goes on trying, and all is well again when the
   server is back. With `reconnect=0` the mount ends when the connection is lost.
-- **Programs that wait can be ended**, by `Ctrl+C` too. A signal that a program handles itself has to wait.
+- **Programs that wait can be ended**, by `Ctrl+C` too. A signal that a program handles itself has to wait. Linux makes
+  one exception: while any program looks up a new name in a directory, others that create or remove something in the same
+  directory can not be ended before that one. Desktops look for a trash in the top directory of a mount.
 - **Locks are kept.** The server gives them to nobody else for 30 seconds after it has noticed that the connection ended,
   and then back to this client, see [libapsio](https://github.com/abbyssoul/libapsio/blob/master/docs/kept-locks.md).
   They also outlive a restart of the server, if the client was connected until less than 25 seconds before it is back and

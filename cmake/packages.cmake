@@ -3,11 +3,16 @@ set(APSIOD_PACKAGE_VERSION "${PROJECT_VERSION}" CACHE STRING "Version of the pac
 
 set(PACKAGING_DIR "${CMAKE_CURRENT_SOURCE_DIR}/packaging")
 set(CPACK_COMPONENTS_ALL daemon)
+# conanfile.py collects the licenses of the libraries that the programs contain. packaging/build.sh fails without them
+set(LICENSES_DIR "${CMAKE_BINARY_DIR}/generators/licenses")
 install(FILES packaging/debian/daemon/copyright DESTINATION ${CMAKE_INSTALL_DOCDIR} COMPONENT daemon)
+install(FILES "${LICENSES_DIR}/daemon/THIRD-PARTY-LICENSES" DESTINATION ${CMAKE_INSTALL_DOCDIR} COMPONENT daemon OPTIONAL)
 if(APSIOD_BUILD_CLIENT)
   list(APPEND CPACK_COMPONENTS_ALL client)
   install(FILES packaging/debian/client/copyright DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/apsiod-client
     COMPONENT client)
+  install(FILES "${LICENSES_DIR}/client/THIRD-PARTY-LICENSES" DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/apsiod-client
+    COMPONENT client OPTIONAL)
 endif()
 
 set(CPACK_GENERATOR DEB)

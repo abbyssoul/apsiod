@@ -45,7 +45,8 @@ export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$source" log -1 --format
 build=build/Release
 configure() {
     cmake -S . -B "$build" -G Ninja -DCMAKE_TOOLCHAIN_FILE=generators/conan_toolchain.cmake \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$1" -DAPSIOD_PACKAGE_VERSION="$debian_version" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$1" -DAPSIOD_VERSION="$version" \
+        -DAPSIOD_PACKAGE_VERSION="$debian_version" \
         -DAPSIOD_MOUNT_HELPER_DIR="$helper" -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" > "$work/configure.log" ||
         { cat "$work/configure.log"; exit 1; }
 }
@@ -70,6 +71,14 @@ done
 cp LICENSE packaging/install.sh "$work/$name"
 cp packaging/INSTALL.md "$work/$name/README.md"
 cp /usr/share/common-licenses/GPL-3 "$work/$name/client/share/doc/apsiod-client/COPYING"
+# That of libfuse, whose Conan package only refers to it. Debian has both
+cp /usr/share/common-licenses/LGPL-2.1 "$work/$name/client/share/doc/apsiod-client/COPYING.LGPL-2.1"
+for licenses in "$work/$name"/{server/share/doc/apsiod,client/share/doc/apsiod-client}/THIRD-PARTY-LICENSES; do
+    grep -q '^openssl ' "$licenses"
+done
+for package in "$results"/*.deb; do
+    dpkg-deb -c "$package" | grep '/THIRD-PARTY-LICENSES$' > /dev/null || { echo "$package has no licenses" >&2; exit 1; }
+done
 tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf - "$name" |
     gzip -n > "$results/$name.tar.gz"
 
@@ -78,6 +87,9 @@ for program in "$work/$name"/*/sbin/*; do
     needed=$(readelf -d "$program" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -vE '^(libc|libm|ld-linux.*)\.so' || true)
     [[ -z $needed ]] || { echo "$program needs $needed" >&2; exit 1; }
     readelf -h "$program" | grep -q 'DYN (' || { echo "$program is not position independent" >&2; exit 1; }
-    "$program" --version
+    says=$("$program" --version)
+    echo "$says"
+    # mount.9ps has a version of its own
+    [[ $program = */mount.9ps || $says = *" $version" ]] || { echo "$program does not say $version" >&2; exit 1; }
 done
 ls -l "$results"

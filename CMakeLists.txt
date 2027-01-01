@@ -4,6 +4,12 @@ set(APSIOD_CORE_VERSION "0.1.0")
 if(APSIOD_VERSION)
   string(REGEX MATCH "^[0-9]+[.][0-9]+[.][0-9]+" APSIOD_CORE_VERSION "${APSIOD_VERSION}")
 endif()
+# What the programs say, such as 1.0.0-rc1: whoever reports a fault has to know which one it was
+string(REGEX REPLACE "^[0-9]+[.][0-9]+[.][0-9]+-?" "" APSIOD_PRE_RELEASE "${APSIOD_VERSION}")
+set(APSIOD_FULL_VERSION "${APSIOD_CORE_VERSION}")
+if(APSIOD_PRE_RELEASE)
+  string(APPEND APSIOD_FULL_VERSION "-${APSIOD_PRE_RELEASE}")
+endif()
 project(apsiod VERSION "${APSIOD_CORE_VERSION}"
   DESCRIPTION "Serves files over 9P, encrypted by TLS"
   LANGUAGES CXX

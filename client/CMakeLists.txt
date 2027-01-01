@@ -39,7 +39,7 @@ target_compile_options(mount.9ps PRIVATE ${HARDENING})
 target_link_libraries(mount.9ps PRIVATE mount_helper -Wl,-z,relro,-z,now)
 
 add_executable(mount.9pfuse mount_9pfuse.cpp)
-target_compile_definitions(mount.9pfuse PRIVATE APSIOD_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(mount.9pfuse PRIVATE APSIOD_VERSION="${APSIOD_FULL_VERSION}")
 target_compile_options(mount.9pfuse PRIVATE ${HARDENING} -Wno-old-style-cast -Wno-float-equal)
 target_link_libraries(mount.9pfuse PRIVATE mount_helper ${FUSE_LIBRARY} Threads::Threads -Wl,-z,relro,-z,now)
 if(APSIOD_CLIENT_SANITIZE)

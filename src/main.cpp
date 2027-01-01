@@ -122,7 +122,8 @@ int
 main(int argc, char const* argv[]) {
 	using clime::Parser;
 
-	auto const version	  = Version{APSIOD_VERSION_MAJOR, APSIOD_VERSION_MINOR, APSIOD_VERSION_PATCH};
+	auto const version	  = Version{APSIOD_VERSION_MAJOR, APSIOD_VERSION_MINOR, APSIOD_VERSION_PATCH,
+									  StringLiteral{APSIOD_PRE_RELEASE}};
 	auto	   configFile = StringView{"/etc/apsiod/apsiod.conf"};
 	auto	   checksOnly = false;
 

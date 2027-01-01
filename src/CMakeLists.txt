@@ -23,11 +23,12 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
         libclime::libclime
         -Wl,-z,relro,-z,now
     )
-target_compile_definitions(${PROJECT_NAME}_core PRIVATE APSIOD_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(${PROJECT_NAME}_core PRIVATE APSIOD_VERSION="${APSIOD_FULL_VERSION}")
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         APSIOD_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
         APSIOD_VERSION_MINOR=${PROJECT_VERSION_MINOR}
         APSIOD_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+        APSIOD_PRE_RELEASE="${APSIOD_PRE_RELEASE}"
     )
 
 install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR} COMPONENT daemon)

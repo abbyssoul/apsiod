@@ -1350,19 +1350,29 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
 
     def test_waiting_programs_can_be_ended(self):
         relay = self.relay()
-        put(self.here("file"), b"1" * 100)
+        # Linux keeps a directory locked for a program that looks up a new name, and others that wait for that can not be
+        # ended. Desktops look for a trash in the top directory of each new mount, so this is done in another one. And the
+        # program that goes on waiting only asks for a file that it has open
+        os.mkdir(self.here("d"))
+        put(self.here("d/file"), b"1" * 100)
+        # A signal that a program handles is no reason to fail
+        patient = self.program("""
+            signal.signal(signal.SIGUSR1, lambda *_: None)
+            file = os.open(sys.argv[1], os.O_RDONLY)
+            say("open")
+            input()
+            time.sleep(1.5)  # Until then, the kernel may know the size
+            say("go")
+            say(os.fstat(file).st_size)""", self.here("d/file"))
+        self.assertEqual("open\n", patient.stdout.readline())
         relay.refuses.set()
         relay.cut()
+        patient.stdin.write("\n")
+        patient.stdin.flush()
         scripts = ("os.stat(sys.argv[1])", "open(sys.argv[1]).read()", "os.unlink(sys.argv[1] + 'x')",
                    "os.listdir(os.path.dirname(sys.argv[1]))",
                    "file = open(sys.argv[1] + 'new', 'wb')")
-        programs = [self.program("print('go', flush=True)\n" + script, self.here("file")) for script in scripts]
-        # A signal that a program handles is no reason to fail
-        patient = self.program("""if True:
-            import signal
-            signal.signal(signal.SIGUSR1, lambda *_: None)
-            print('go', flush=True)
-            print(os.stat(sys.argv[1]).st_size)""", self.here("file"))
+        programs = [self.program("print('go', flush=True)\n" + script, self.here("d/file")) for script in scripts]
         for program in (*programs, patient):
             self.assertEqual("go\n", program.stdout.readline())
         time.sleep(1)
@@ -1376,7 +1386,7 @@ class ConnectionTest(test_apsiod.DaemonTestCase):
         self.assertIsNone(patient.poll())
         relay.refuses.clear()
         self.assertEqual("100\n", patient.communicate(timeout=20)[0])
-        self.assertEqual(b"1" * 100, get(self.here("file")))
+        self.assertEqual(b"1" * 100, get(self.here("d/file")))
 
     def test_gives_up_and_comes_back(self):
         relay = self.relay("--reconnect=2")

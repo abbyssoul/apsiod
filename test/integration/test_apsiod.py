@@ -342,7 +342,8 @@ class CommandLineTest(DaemonTestCase):
     def test_version_and_help(self):
         version = self.run_daemon("--version")
         self.assertEqual(0, version.returncode)
-        self.assertRegex(version.stdout + version.stderr, r"apsiod.*\d+\.\d+\.\d+")
+        # A pre-release says so, such as 1.0.0-rc1
+        self.assertRegex(version.stdout + version.stderr, r"^apsiod \d+\.\d+\.\d+(-[0-9A-Za-z.]+)?\n$")
         usage = self.run_daemon("--help")
         self.assertEqual(0, usage.returncode)
         self.assertIn("--config", usage.stdout + usage.stderr)

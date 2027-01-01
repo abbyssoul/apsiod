@@ -2,9 +2,10 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: apsiod
 Source: https://github.com/abbyssoul/apsiod
 Comment:
- The program contains these libraries, each under its own license:
- libapsio, libkasofs, libstyxe, libsolace, libclime, libkvic, libtextparse
- (https://github.com/abbyssoul), OpenSSL: Apache-2.0.
+ The program contains these libraries, each under its own license. The texts are
+ in THIRD-PARTY-LICENSES beside this file.
+ libapsio, libkasofs, libstyxe, libsolace, libclime, libkvic, libtextparse,
+ liblogq, libmetriq (https://github.com/abbyssoul), OpenSSL: Apache-2.0.
  Asio: BSL-1.0. spdlog and fmt: MIT. zlib: Zlib.
  GCC's libstdc++ and libgcc: GPL-3.0 with the GCC Runtime Library Exception.
 
