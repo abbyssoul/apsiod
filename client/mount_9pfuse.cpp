@@ -2294,13 +2294,13 @@ struct Opening {
 	mode_t   mode;  ///< That it was made with
 };
 
-/// Find out whether an earlier attempt to make something has made the file that has this name now, although its answer was
-/// lost, and open it. 'done' gets 0 with a fid of the file and its attributes if so. It gets EEXIST if not, or if the
-/// server can not be sure, and otherwise an error. Programs make files to lock others out, so nothing but a clear answer
-/// of the server counts. See libapsio's docs/lost-answers.md
+/// Find out whether an earlier attempt to make something has made the file that has this name now, although its answer
+/// was lost, and open it. 'done' gets 0 with a fid of the file and its attributes if so. It gets EEXIST if not, or if
+/// the server can not be sure, and otherwise an error. Programs make files to lock others out, so nothing but a clear
+/// answer of the server counts. See libapsio's docs/lost-answers.md
 ///
-/// All is one batch. If the connection is lost once more, that is repeated as a whole, but a fid that belongs to no node
-/// yet would not be found again.
+/// All is one batch. If the connection is lost once more, that is repeated as a whole, but a fid that belongs to no
+/// node yet would not be found again.
 void askWhoMade(uint32_t directoryFid, std::string const& name, std::vector<Attempt> attempts,
 				std::optional<Opening> const& opening, std::function<void(int, uint32_t, Attributes const&)> done) {
 	if (attempts.empty()) {
@@ -3723,9 +3723,9 @@ std::string versionWith(bool news, bool creations) {
 	return std::string{"9P2000.L+ordered"} + (news ? "+changes" : "") + (creations ? "+creations" : "");
 }
 
-/// Give this connection a name, by which the server knows what it has made after it was lost. The connection before ends
-/// with that, and this waits until the server does nothing for it any more: what it had begun could otherwise come after
-/// what is sent now, and remove or overwrite that. Returns what is wrong, or an empty string.
+/// Give this connection a name, by which the server knows what it has made after it was lost. The connection before
+/// ends with that, and this waits until the server does nothing for it any more: what it had begun could otherwise
+/// come after what is sent now, and remove or overwrite that. Returns what is wrong, or an empty string.
 std::string nameConnection() {
 	std::random_device random;
 	char name[33];
