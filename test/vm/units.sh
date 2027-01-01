@@ -207,7 +207,8 @@ expect "the umask can be set" [ "$(stat -c %a /run/carol/group)" = 775 ]
 umount /run/m/carol
 
 systemctl kill -s KILL apsiod@carol
-sleep 6
+sleep 6  # RestartSec and a little more, but a busy computer can take longer
+for _ in $(seq 40); do is_state apsiod@carol active && break; sleep 0.5; done
 expect "it starts again after a crash" is_state apsiod@carol active
 systemctl stop apsiod@carol
 expect "it stops well" [ "$(systemctl show -p Result --value apsiod@carol)" = success ]
