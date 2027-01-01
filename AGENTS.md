@@ -40,6 +40,10 @@ Apply them to all code and tests. Keep changes local and require C++23 or newer.
   the user of the process, so letting anyone else in would give them that user's rights.
 - Several users have a gateway, which only passes connections on, and a daemon each. Whatever needs root is left to
   systemd: do not add code that runs as root. `test/vm/units.sh` tests the units, see CONTRIBUTING.md.
+- Load tests follow the stages in [Services for a million
+  clients](https://github.com/abbyssoul/libsolace/blob/master/docs/million-clients.md#how-to-test): write the limits down first, and
+  offer load at a fixed pace beyond what is possible, which was never done here. Put their programs into `test/`, without
+  host names: they were written anew for each round in `~/.cache`, and one set was deleted.
 - Claims about speed need `test/speed/compare.sh` beside NFS, not a number of our own: "319 MB/s" looked good until
   NFS was measured. Doubt a result that is far off, for either side: NFS with TLS first got 40 MB/s, only because the
   virtual machine had not loaded the processor's cipher driver.

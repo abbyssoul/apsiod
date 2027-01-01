@@ -20,3 +20,5 @@ Next, most important first:
 5. **Locks between users.** Each daemon knows only the locks of its own user.
 6. **Daemons that stop when idle.** One is started when its user connects, and then stays.
 7. **Packages** for distributions.
+8. **Load tests that anybody can repeat,** as one command with limits, and with more requests than the server can answer. See
+   [where our services stand](https://github.com/abbyssoul/libsolace/blob/master/docs/million-clients.md#where-our-services-stand).
